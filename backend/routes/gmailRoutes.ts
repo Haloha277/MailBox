@@ -18,6 +18,8 @@ import {
   type GmailMessagePart,
   type GmailRawMessage,
   buildRawMimeMessage,
+  embedInlineCidData,
+  extractInlineCidReferences,
   parseGmailMessage,
 } from '../gmail/mime.ts';
 import {
@@ -260,6 +262,41 @@ gmailRouter.get('/messages', async (req: AuthenticatedRequest, res) => {
   }
 });
 
+async function resolveMessageInlineImages(
+  accessToken: string,
+  raw: GmailRawMessage,
+  parsed: ReturnType<typeof parseGmailMessage>,
+) {
+  if (!parsed.htmlBody || !parsed.htmlBody.includes('cid:')) {
+    return parsed;
+  }
+  const refs = extractInlineCidReferences(raw.payload).filter(
+    (r) => r.size <= 5 * 1024 * 1024,
+  );
+  if (refs.length === 0) return parsed;
+
+  const cidMap = new Map<string, {mimeType: string; data: string}>();
+  await mapWithConcurrency(refs.slice(0, 12), 4, async (ref) => {
+    try {
+      const att = await gmailFetch<{data?: string}>(
+        accessToken,
+        `/messages/${encodeURIComponent(raw.id)}/attachments/${encodeURIComponent(ref.attachmentId)}`,
+      );
+      if (att.data) {
+        const stdBase64 = att.data.replace(/-/g, '+').replace(/_/g, '/');
+        cidMap.set(ref.cid, {mimeType: ref.mimeType, data: stdBase64});
+      }
+    } catch {
+      // Non-blocking fallback
+    }
+  });
+
+  if (cidMap.size > 0) {
+    parsed.htmlBody = embedInlineCidData(parsed.htmlBody, cidMap);
+  }
+  return parsed;
+}
+
 gmailRouter.get('/threads/:threadId', async (req: AuthenticatedRequest, res) => {
   try {
     const token = req.accessToken!;
@@ -275,7 +312,11 @@ gmailRouter.get('/threads/:threadId', async (req: AuthenticatedRequest, res) => 
       messages?: GmailRawMessage[];
     }>(token, `/threads/${encodeURIComponent(threadId)}?format=full`);
 
-    const messages = (rawThread.messages || []).map((m) => parseGmailMessage(m));
+    const messages = await Promise.all(
+      (rawThread.messages || []).map((m) =>
+        resolveMessageInlineImages(token, m, parseGmailMessage(m)),
+      ),
+    );
     res.json({
       id: rawThread.id,
       historyId: rawThread.historyId,
@@ -560,7 +601,11 @@ gmailRouter.get('/drafts/:draftId', async (req: AuthenticatedRequest, res) => {
       token,
       `/drafts/${encodeURIComponent(draftId)}?format=full`,
     );
-    const parsed = parseGmailMessage(rawDraft.message, rawDraft.id);
+    const parsed = await resolveMessageInlineImages(
+      token,
+      rawDraft.message,
+      parseGmailMessage(rawDraft.message, rawDraft.id),
+    );
     res.json({draftId: rawDraft.id, message: parsed});
   } catch (error) {
     handleGmailRouteError(res, error);

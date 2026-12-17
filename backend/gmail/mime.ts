@@ -102,6 +102,13 @@ function getHeader(headers: GmailHeader[] | undefined, target: string): string {
   return found?.value || '';
 }
 
+export interface InlineCidRef {
+  cid: string;
+  attachmentId: string;
+  mimeType: string;
+  size: number;
+}
+
 function extractParts(
   part: GmailMessagePart | undefined,
   acc: {
@@ -109,20 +116,34 @@ function extractParts(
     textParts: string[];
     attachments: EmailAttachment[];
     inlineCidMap: Map<string, {mimeType: string; data: string}>;
+    inlineCidRefs: InlineCidRef[];
   },
 ) {
   if (!part) return;
   const mime = (part.mimeType || '').toLowerCase();
   const disposition = getHeader(part.headers, 'Content-Disposition').toLowerCase();
-  const contentIdRaw = getHeader(part.headers, 'Content-ID');
+  const contentIdRaw = getHeader(part.headers, 'Content-ID') || getHeader(part.headers, 'X-Attachment-Id');
   const contentId = contentIdRaw.replace(/^<|>$/g, '').trim();
   const filename = part.filename || '';
 
-  if (filename || disposition.startsWith('attachment') || part.body?.attachmentId) {
-    const isInline = disposition.startsWith('inline') || Boolean(contentId);
-    if (isInline && contentId && part.body?.data) {
+  if (
+    filename ||
+    disposition.startsWith('attachment') ||
+    part.body?.attachmentId ||
+    (contentId && mime.startsWith('image/'))
+  ) {
+    const isInline =
+      disposition.startsWith('inline') || Boolean(contentId) || mime.startsWith('image/');
+    if (contentId && part.body?.data) {
       const stdBase64 = part.body.data.replace(/-/g, '+').replace(/_/g, '/');
       acc.inlineCidMap.set(contentId, {mimeType: mime || 'image/png', data: stdBase64});
+    } else if (contentId && part.body?.attachmentId) {
+      acc.inlineCidRefs.push({
+        cid: contentId,
+        attachmentId: part.body.attachmentId,
+        mimeType: mime || 'image/png',
+        size: part.body.size || 0,
+      });
     }
     if (filename) {
       acc.attachments.push({
@@ -131,7 +152,7 @@ function extractParts(
         filename,
         mimeType: mime || 'application/octet-stream',
         size: part.body?.size || 0,
-        inline: isInline,
+        inline: isInline && Boolean(contentId),
         contentId: contentId || undefined,
       });
     }
@@ -146,6 +167,35 @@ function extractParts(
       extractParts(child, acc);
     }
   }
+}
+
+export function embedInlineCidData(
+  htmlBody: string,
+  cidMap: Map<string, {mimeType: string; data: string}>,
+): string {
+  if (!htmlBody || cidMap.size === 0) return htmlBody;
+  let result = htmlBody;
+  for (const [cid, img] of cidMap.entries()) {
+    const cleanCid = cid.replace(/^<|>$/g, '').trim();
+    if (!cleanCid) continue;
+    const safeCid = cleanCid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const encodedCid = encodeURIComponent(cleanCid).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const dataUri = `data:${img.mimeType};base64,${img.data}`;
+    result = result.replace(new RegExp(`cid:(?:${safeCid}|${encodedCid})`, 'gi'), dataUri);
+  }
+  return result;
+}
+
+export function extractInlineCidReferences(part?: GmailMessagePart): InlineCidRef[] {
+  const acc = {
+    htmlParts: [] as string[],
+    textParts: [] as string[],
+    attachments: [] as EmailAttachment[],
+    inlineCidMap: new Map<string, {mimeType: string; data: string}>(),
+    inlineCidRefs: [] as InlineCidRef[],
+  };
+  extractParts(part, acc);
+  return acc.inlineCidRefs;
 }
 
 export function parseGmailMessage(raw: GmailRawMessage, draftId?: string): EmailMessage {
@@ -164,17 +214,11 @@ export function parseGmailMessage(raw: GmailRawMessage, draftId?: string): Email
     textParts: [] as string[],
     attachments: [] as EmailAttachment[],
     inlineCidMap: new Map<string, {mimeType: string; data: string}>(),
+    inlineCidRefs: [] as InlineCidRef[],
   };
   extractParts(raw.payload, acc);
 
-  let htmlBody = acc.htmlParts.join('\n');
-  for (const [cid, img] of acc.inlineCidMap.entries()) {
-    const safeCid = cid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    htmlBody = htmlBody.replace(
-      new RegExp(`cid:${safeCid}`, 'gi'),
-      `data:${img.mimeType};base64,${img.data}`,
-    );
-  }
+  let htmlBody = embedInlineCidData(acc.htmlParts.join('\n'), acc.inlineCidMap);
   htmlBody = sanitizeEmailHtmlServer(htmlBody);
   const textBody = acc.textParts.join('\n');
 

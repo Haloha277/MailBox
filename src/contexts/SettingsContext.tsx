@@ -2,7 +2,8 @@ import React, {createContext, useContext, useEffect, useState} from 'react';
 import {DEFAULT_SETTINGS} from '../../shared/constants/mail.ts';
 import type {MailBoxSettings} from '../../shared/types/mail.ts';
 
-const SETTINGS_STORAGE_KEY = 'mailbox_settings_v1';
+const SETTINGS_STORAGE_KEY = 'mailbox_settings_v2';
+const LEGACY_SETTINGS_STORAGE_KEY = 'mailbox_settings_v1';
 
 interface SettingsContextValue {
   settings: MailBoxSettings;
@@ -123,8 +124,19 @@ const SettingsContext = createContext<SettingsContextValue | null>(null);
 function loadSettings(): MailBoxSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!raw) return DEFAULT_SETTINGS;
-    return {...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<MailBoxSettings>)};
+    if (raw) {
+      return {...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<MailBoxSettings>)};
+    }
+    const legacy = localStorage.getItem(LEGACY_SETTINGS_STORAGE_KEY);
+    if (legacy) {
+      const parsedLegacy = JSON.parse(legacy) as Partial<MailBoxSettings>;
+      return {
+        ...DEFAULT_SETTINGS,
+        ...parsedLegacy,
+        externalImagesPolicy: 'always',
+      };
+    }
+    return DEFAULT_SETTINGS;
   } catch {
     return DEFAULT_SETTINGS;
   }

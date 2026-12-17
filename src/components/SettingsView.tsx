@@ -2,7 +2,10 @@ import React, {useState} from 'react';
 import {
   ArrowLeft,
   Bell,
+  Bot,
+  Check,
   Clock,
+  Copy,
   Globe,
   HardDrive,
   Image as ImageIcon,
@@ -21,6 +24,7 @@ import {
 import {MAILBOX_BRAND_LOGO} from '../../shared/constants/mail.ts';
 import {useAccounts} from '../contexts/AccountsContext.tsx';
 import {useSettings} from '../contexts/SettingsContext.tsx';
+import {API_BASE_URL, API_CREDENTIALS, apiUrl} from '../utils/apiUrl.ts';
 import {ConfirmDialog} from './ConfirmDialog.tsx';
 import {PWAInstallButton} from './PWAInstallButton.tsx';
 
@@ -38,13 +42,67 @@ export const SettingsView: React.FC<SettingsViewProps> = ({onBack, onOpenPrivacy
     signOutAccount,
     signOutAll,
     disconnectAuthorization,
+    getAccessToken,
   } = useAccounts();
   const {settings, updateSettings, resetLocalCache, t} = useSettings();
   const [notice, setNotice] = useState<string | null>(null);
+  const [mcpToken, setMcpToken] = useState<string | null>(null);
+  const [mcpLoading, setMcpLoading] = useState(false);
+  const [copiedField, setCopiedField] = useState<'endpoint' | 'token' | null>(null);
   const [confirmAction, setConfirmAction] = useState<{
     type: 'CLEAR_CACHE' | 'SIGN_OUT' | 'REVOKE';
     email?: string;
   } | null>(null);
+
+  const mcpEndpointUrl = `${API_BASE_URL || (typeof window !== 'undefined' ? window.location.origin : '')}/mcp`;
+
+  const handleCopyText = async (value: string, field: 'endpoint' | 'token') => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedField(field);
+      setTimeout(() => setCopiedField(null), 2000);
+    } catch {
+      setNotice('Could not copy automatically. Please copy the value manually.');
+    }
+  };
+
+  const handleGenerateMcpToken = async () => {
+    if (!activeAccount) {
+      setNotice('Sign in with a Google account first to generate an MCP Bearer token.');
+      return;
+    }
+    const token = getAccessToken(activeAccount.email);
+    if (!token) {
+      setNotice('Please sign in again to refresh your account token.');
+      return;
+    }
+    setMcpLoading(true);
+    try {
+      const res = await fetch(apiUrl('/api/auth/mcp-token'), {
+        method: 'POST',
+        credentials: API_CREDENTIALS,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-Account-Email': activeAccount.email,
+          'X-Requested-With': 'MailBox',
+          'Content-Type': 'application/json',
+        },
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        accessToken?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.accessToken) {
+        throw new Error(data.error || 'Failed to generate MCP Bearer token.');
+      }
+      setMcpToken(data.accessToken);
+      setNotice('MCP Bearer token generated for your active account.');
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Unable to generate MCP Bearer token.');
+    } finally {
+      setMcpLoading(false);
+    }
+  };
 
   const handleToggleDesktopNotifications = async () => {
     if (settings.desktopNotifications) {
@@ -470,6 +528,89 @@ export const SettingsView: React.FC<SettingsViewProps> = ({onBack, onOpenPrivacy
                     }`}
                   />
                 </button>
+              </div>
+            </div>
+          </section>
+
+          {/* ChatGPT & Remote MCP */}
+          <section className="space-y-2">
+            <h2 className="px-2 text-xs font-semibold text-[#444746] dark:text-[#9AA0A6]">
+              ChatGPT &amp; Remote MCP
+            </h2>
+            <div className="space-y-0.5 rounded-3xl overflow-hidden">
+              <div className="bg-white dark:bg-[#1E1F24] px-4 py-3.5 space-y-2.5">
+                <div className="flex items-center gap-3.5">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#C2E7FF] text-[#001D35]">
+                    <Bot className="h-5 w-5" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-medium">Remote MCP Endpoint (Streamable HTTP)</p>
+                    <p className="text-xs text-[#444746] dark:text-[#9AA0A6]">
+                      Connect ChatGPT via Settings &rarr; Apps &amp; Connectors &rarr; Create (OAuth or Bearer)
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 rounded-2xl bg-[#F6F8FC] dark:bg-[#28292E] px-3 py-2 border border-black/8 dark:border-white/8">
+                  <code className="flex-1 truncate font-mono text-xs">{mcpEndpointUrl}</code>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyText(mcpEndpointUrl, 'endpoint')}
+                    className="inline-flex items-center gap-1 rounded-xl bg-[#EDF2FA] dark:bg-[#1E1F24] px-2.5 py-1 text-xs font-medium shrink-0"
+                  >
+                    {copiedField === 'endpoint' ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-emerald-500" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" />
+                        <span>Copy</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div className="bg-white dark:bg-[#1E1F24] px-4 py-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <p className="text-sm font-medium">MCP Bearer Token (optional)</p>
+                    <p className="text-xs text-[#444746] dark:text-[#9AA0A6]">
+                      For MCP Inspector or direct Bearer connector mode on {activeAccount?.email || 'your account'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={mcpLoading || !activeAccount}
+                    onClick={handleGenerateMcpToken}
+                    className="rounded-full bg-[#0B57D0] dark:bg-[#A8C7FA] px-4 py-2 text-xs font-semibold text-white dark:text-[#062E6F] hover:opacity-95 disabled:opacity-45"
+                  >
+                    {mcpLoading ? 'Generating...' : mcpToken ? 'Regenerate Token' : 'Generate Token'}
+                  </button>
+                </div>
+                {mcpToken && (
+                  <div className="flex items-center gap-2 rounded-2xl bg-[#F6F8FC] dark:bg-[#28292E] px-3 py-2 border border-black/8 dark:border-white/8">
+                    <code className="flex-1 truncate font-mono text-xs">{mcpToken}</code>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyText(mcpToken, 'token')}
+                      className="inline-flex items-center gap-1 rounded-xl bg-[#EDF2FA] dark:bg-[#1E1F24] px-2.5 py-1 text-xs font-medium shrink-0"
+                    >
+                      {copiedField === 'token' ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-emerald-500" />
+                          <span>Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5" />
+                          <span>Copy</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           </section>

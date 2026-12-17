@@ -11,6 +11,7 @@ import {
 } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
 import {MAILBOX_SCOPES} from '../../shared/constants/mail.ts';
+import {API_CREDENTIALS, apiUrl} from '../utils/apiUrl.ts';
 
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 const auth = getAuth(app);
@@ -68,9 +69,9 @@ async function verifyAndExtractAccount(
   uid: string;
   consentVerified: boolean;
 }> {
-  const verifyRes = await fetch('/api/auth/verify', {
+  const verifyRes = await fetch(apiUrl('/api/auth/verify'), {
     method: 'POST',
-    credentials: 'same-origin',
+    credentials: API_CREDENTIALS,
     headers: {
       Authorization: `Bearer ${accessToken}`,
       'X-Requested-With': 'MailBox',
@@ -117,9 +118,9 @@ export interface ServerSessionSnapshot {
 
 export async function fetchServerSession(): Promise<ServerSessionSnapshot | null> {
   try {
-    const res = await fetch('/api/auth/session', {
+    const res = await fetch(apiUrl('/api/auth/session'), {
       method: 'GET',
-      credentials: 'same-origin',
+      credentials: API_CREDENTIALS,
       headers: {'X-Requested-With': 'MailBox'},
     });
     if (!res.ok) return null;
@@ -131,9 +132,9 @@ export async function fetchServerSession(): Promise<ServerSessionSnapshot | null
 
 export async function refreshServerSessionToken(email: string): Promise<string | null> {
   try {
-    const res = await fetch('/api/auth/refresh', {
+    const res = await fetch(apiUrl('/api/auth/refresh'), {
       method: 'POST',
-      credentials: 'same-origin',
+      credentials: API_CREDENTIALS,
       headers: {
         'X-Account-Email': email.toLowerCase(),
         'X-Requested-With': 'MailBox',
@@ -152,9 +153,9 @@ export async function refreshServerSessionToken(email: string): Promise<string |
 }
 
 export async function syncServerSwitchAccount(email: string): Promise<void> {
-  await fetch('/api/auth/switch', {
+  await fetch(apiUrl('/api/auth/switch'), {
     method: 'POST',
-    credentials: 'same-origin',
+    credentials: API_CREDENTIALS,
     headers: {
       'Content-Type': 'application/json',
       'X-Requested-With': 'MailBox',
@@ -164,9 +165,9 @@ export async function syncServerSwitchAccount(email: string): Promise<void> {
 }
 
 export async function signOutServerSession(params: {email?: string; all?: boolean}): Promise<void> {
-  await fetch('/api/auth/signout', {
+  await fetch(apiUrl('/api/auth/signout'), {
     method: 'POST',
-    credentials: 'same-origin',
+    credentials: API_CREDENTIALS,
     headers: {
       'Content-Type': 'application/json',
       'X-Requested-With': 'MailBox',

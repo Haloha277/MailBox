@@ -8,6 +8,7 @@ import type {
   ThreadDetailResponse,
 } from '../../shared/types/mail.ts';
 import {refreshServerSessionToken} from './firebaseAuth.ts';
+import {API_CREDENTIALS, apiUrl} from '../utils/apiUrl.ts';
 
 export class ApiClientError extends Error {
   status: number;
@@ -43,8 +44,13 @@ async function apiRequest<T>(
   };
 
   let res: Response;
+  const resolvedUrl = apiUrl(path);
   try {
-    res = await fetch(path, {...init, credentials: 'same-origin', headers: buildHeaders(opts.token)});
+    res = await fetch(resolvedUrl, {
+      ...init,
+      credentials: API_CREDENTIALS,
+      headers: buildHeaders(opts.token),
+    });
   } catch {
     throw new ApiClientError(
       'Network unavailable or MailBox backend could not be reached.',
@@ -57,9 +63,9 @@ async function apiRequest<T>(
     const freshToken = await refreshServerSessionToken(opts.accountEmail);
     if (freshToken) {
       try {
-        res = await fetch(path, {
+        res = await fetch(resolvedUrl, {
           ...init,
-          credentials: 'same-origin',
+          credentials: API_CREDENTIALS,
           headers: buildHeaders(freshToken),
         });
       } catch {
@@ -217,11 +223,13 @@ export async function downloadAttachment(
     filename: params.filename,
     mimeType: params.mimeType,
   });
-  const targetUrl = `/api/gmail/messages/${encodeURIComponent(params.messageId)}/attachments/${encodeURIComponent(
-    params.attachmentId,
-  )}?${qs.toString()}`;
+  const targetUrl = apiUrl(
+    `/api/gmail/messages/${encodeURIComponent(params.messageId)}/attachments/${encodeURIComponent(
+      params.attachmentId,
+    )}?${qs.toString()}`,
+  );
   let res = await fetch(targetUrl, {
-    credentials: 'same-origin',
+    credentials: API_CREDENTIALS,
     headers: {
       Authorization: `Bearer ${opts.token}`,
       'X-Account-Email': opts.accountEmail,
@@ -232,7 +240,7 @@ export async function downloadAttachment(
     const freshToken = await refreshServerSessionToken(opts.accountEmail);
     if (freshToken) {
       res = await fetch(targetUrl, {
-        credentials: 'same-origin',
+        credentials: API_CREDENTIALS,
         headers: {
           Authorization: `Bearer ${freshToken}`,
           'X-Account-Email': opts.accountEmail,

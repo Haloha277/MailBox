@@ -23,6 +23,7 @@ import {
 } from '../auth/verifyAccountToken.ts';
 import {GmailApiError, gmailFetch} from '../gmail/gmailClient.ts';
 import {buildRawMimeMessage} from '../gmail/mime.ts';
+import {mintMcpAccessToken, tryCompleteMcpOAuthCallback} from '../mcp/mcpAuth.ts';
 
 export const authRouter = Router();
 
@@ -357,7 +358,9 @@ authRouter.get('/callback', async (req, res) => {
   const state = typeof req.query.state === 'string' ? req.query.state : '';
   const cookies = parseCookies(req);
   const storedStatePayload = cookies[OAUTH_STATE_COOKIE_NAME]
-    ? decryptJsonPayload<{state: string; createdAt: number}>(cookies[OAUTH_STATE_COOKIE_NAME])
+    ? decryptJsonPayload<{state: string; createdAt: number; mcpFlow?: boolean}>(
+        cookies[OAUTH_STATE_COOKIE_NAME],
+      )
     : null;
   clearSecureCookie(req, res, OAUTH_STATE_COOKIE_NAME);
 
@@ -423,24 +426,64 @@ authRouter.get('/callback', async (req, res) => {
     const expiresInMs =
       (typeof tokenJson.expires_in === 'number' ? tokenJson.expires_in : 3600) * 1000;
 
+    const expiresAt = Date.now() + Math.max(60_000, expiresInMs - 120_000);
+    const effectiveRefreshToken = tokenJson.refresh_token || existing?.refreshToken;
+
     session.accounts[email] = {
       id: identity.sub,
       email,
       name: identity.name,
       avatarUrl: identity.avatarUrl,
       accessToken: tokenJson.access_token,
-      refreshToken: tokenJson.refresh_token || existing?.refreshToken,
-      expiresAt: Date.now() + Math.max(60_000, expiresInMs - 120_000),
+      refreshToken: effectiveRefreshToken,
+      expiresAt,
       connectedAt: existing?.connectedAt || Date.now(),
       consentVerified: isConsented,
     };
     session.activeEmail = email;
     writeSessionCookie(req, res, session);
 
+    if (
+      storedStatePayload.mcpFlow &&
+      tryCompleteMcpOAuthCallback(req, res, {
+        email,
+        name: identity.name,
+        googleAccessToken: tokenJson.access_token,
+        googleRefreshToken: effectiveRefreshToken,
+        googleExpiresAt: expiresAt,
+      })
+    ) {
+      return;
+    }
+
     res.redirect('/');
   } catch {
     res.redirect('/?auth_error=' + encodeURIComponent('Google sign-in failed while connecting your account.'));
   }
+});
+
+authRouter.post('/mcp-token', requireAccountAuth, (req: AuthenticatedRequest, res) => {
+  const identity = req.accountIdentity!;
+  const googleToken = req.accessToken!;
+  const email = identity.email.toLowerCase();
+  const session = readSessionCookie(req);
+  const stored = session.accounts[email];
+
+  const minted = mintMcpAccessToken({
+    email,
+    name: identity.name,
+    googleAccessToken: googleToken,
+    googleRefreshToken: stored?.refreshToken,
+    googleExpiresAt: stored?.expiresAt || Date.now() + 50 * 60 * 1000,
+    ttlSec: stored?.refreshToken ? 7 * 24 * 3600 : 3600,
+  });
+
+  res.json({
+    token: minted.accessToken,
+    expiresIn: minted.expiresIn,
+    hasRefreshToken: Boolean(stored?.refreshToken),
+    email,
+  });
 });
 
 authRouter.post('/challenge', requireAccountAuth, async (req: AuthenticatedRequest, res) => {

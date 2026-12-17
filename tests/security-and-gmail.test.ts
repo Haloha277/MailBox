@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import test from 'node:test';
+import {Client} from '@modelcontextprotocol/sdk/client/index.js';
+import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {createBackendApp} from '../backend/app.ts';
 import {
   buildRawMimeMessage,
@@ -8,6 +11,10 @@ import {
   encodeBase64Url,
   parseGmailMessage,
 } from '../backend/gmail/mime.ts';
+import {
+  mintMcpAccessToken,
+  mintMcpAuthorizationCode,
+} from '../backend/mcp/mcpAuth.ts';
 import {
   sanitizeEmailHtmlServer,
   sanitizeHeaderValue,
@@ -324,6 +331,336 @@ test('Encrypted HttpOnly session cookie restores login and consent across page r
     });
     const afterJson = (await afterSignout.json()) as {accounts: unknown[]};
     assert.equal(afterJson.accounts.length, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    server.close();
+  }
+});
+
+test('MCP OAuth 2.1 discovery, Dynamic Client Registration, PKCE S256, and 401 challenge work end-to-end', async () => {
+  const {server, baseUrl} = await startTestServer();
+  try {
+    // 1. Unauthenticated /mcp returns 401 with resource_metadata challenge
+    const unauthPost = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({jsonrpc: '2.0', id: 1, method: 'initialize'}),
+    });
+    assert.equal(unauthPost.status, 401);
+    const wwwAuth = unauthPost.headers.get('www-authenticate') || '';
+    assert.equal(wwwAuth.includes('/.well-known/oauth-protected-resource'), true);
+
+    // 2. OAuth Protected Resource & Authorization Server Metadata
+    const prRes = await fetch(`${baseUrl}/.well-known/oauth-protected-resource`);
+    assert.equal(prRes.status, 200);
+    const prJson = (await prRes.json()) as {resource: string; authorization_servers: string[]};
+    assert.equal(prJson.resource.endsWith('/mcp'), true);
+    assert.ok(prJson.authorization_servers.length >= 1);
+
+    const asRes = await fetch(`${baseUrl}/.well-known/oauth-authorization-server`);
+    assert.equal(asRes.status, 200);
+    const asJson = (await asRes.json()) as {
+      authorization_endpoint: string;
+      token_endpoint: string;
+      registration_endpoint: string;
+      code_challenge_methods_supported: string[];
+    };
+    assert.equal(asJson.authorization_endpoint.endsWith('/oauth/authorize'), true);
+    assert.equal(asJson.token_endpoint.endsWith('/oauth/token'), true);
+    assert.equal(asJson.registration_endpoint.endsWith('/oauth/register'), true);
+    assert.equal(asJson.code_challenge_methods_supported.includes('S256'), true);
+
+    // 3. RFC 7591 Dynamic Client Registration
+    const badDcr = await fetch(`${baseUrl}/oauth/register`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({client_name: 'Bad', redirect_uris: ['javascript:alert(1)']}),
+    });
+    assert.equal(badDcr.status, 400);
+
+    const dcrRes = await fetch(`${baseUrl}/oauth/register`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        client_name: 'ChatGPT Connector',
+        redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect'],
+      }),
+    });
+    assert.equal(dcrRes.status, 201);
+    const dcrJson = (await dcrRes.json()) as {client_id: string};
+    assert.ok(dcrJson.client_id.startsWith('mcp_client_'));
+
+    // 4. PKCE S256 verification on /oauth/token
+    const verifier = 'test-pkce-code-verifier-secret-string-0123456789';
+    const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+    const code = mintMcpAuthorizationCode({
+      pending: {
+        clientId: dcrJson.client_id,
+        redirectUri: 'https://chatgpt.com/connector_platform_oauth_redirect',
+        state: 'xyz',
+        codeChallenge: challenge,
+        codeChallengeMethod: 'S256',
+        scope: 'https://www.googleapis.com/auth/gmail.modify',
+        createdAt: Date.now(),
+      },
+      email: 'mcpuser@gmail.com',
+      name: 'MCP User',
+      googleAccessToken: 'mock-google-token',
+      googleExpiresAt: Date.now() + 3600_000,
+    });
+
+    const wrongVerifierRes = await fetch(`${baseUrl}/oauth/token`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri: 'https://chatgpt.com/connector_platform_oauth_redirect',
+        code_verifier: 'wrong-verifier',
+      }),
+    });
+    assert.equal(wrongVerifierRes.status, 400);
+
+    const tokenRes = await fetch(`${baseUrl}/oauth/token`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri: 'https://chatgpt.com/connector_platform_oauth_redirect',
+        code_verifier: verifier,
+      }),
+    });
+    assert.equal(tokenRes.status, 200);
+    const tokenJson = (await tokenRes.json()) as {
+      access_token: string;
+      refresh_token: string;
+      token_type: string;
+    };
+    assert.equal(tokenJson.token_type, 'Bearer');
+    assert.ok(tokenJson.access_token.startsWith('mcp_at_'));
+    assert.ok(tokenJson.refresh_token.startsWith('mcp_rt_'));
+  } finally {
+    server.close();
+  }
+});
+
+test('Remote MCP Server discovers all 9 tools, aligns PRIMARY with All mail, and executes real Gmail actions via Streamable HTTP', async () => {
+  const originalFetch = globalThis.fetch;
+  const {server, baseUrl} = await startTestServer();
+  let capturedListQuery = '';
+  let capturedSentMime = '';
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith(`${baseUrl}/`)) {
+      return originalFetch(input, init);
+    }
+    if (url.endsWith('/gmail/v1/users/me/profile')) {
+      return new Response(
+        JSON.stringify({
+          emailAddress: 'mcpuser@gmail.com',
+          messagesTotal: 420,
+          threadsTotal: 210,
+          historyId: '987654',
+        }),
+        {status: 200, headers: {'Content-Type': 'application/json'}},
+      );
+    }
+    if (url.includes('/gmail/v1/users/me/labels/')) {
+      return new Response(JSON.stringify({threadsUnread: 3, messagesUnread: 4}), {
+        status: 200,
+        headers: {'Content-Type': 'application/json'},
+      });
+    }
+    if (url.includes('/gmail/v1/users/me/messages?')) {
+      capturedListQuery = url;
+      return new Response(
+        JSON.stringify({
+          messages: [{id: 'm-1', threadId: 't-1'}],
+        }),
+        {status: 200, headers: {'Content-Type': 'application/json'}},
+      );
+    }
+    if (url.includes('/gmail/v1/users/me/messages/m-1')) {
+      return new Response(
+        JSON.stringify({
+          id: 'm-1',
+          threadId: 't-1',
+          labelIds: ['INBOX', 'UNREAD'],
+          snippet: 'Welcome to MailBox',
+          internalDate: String(Date.now()),
+          payload: {
+            headers: [
+              {name: 'From', value: 'Team <team@example.com>'},
+              {name: 'To', value: 'mcpuser@gmail.com'},
+              {name: 'Subject', value: 'Latest Arrival'},
+            ],
+          },
+        }),
+        {status: 200, headers: {'Content-Type': 'application/json'}},
+      );
+    }
+    if (url.endsWith('/gmail/v1/users/me/messages/send')) {
+      const body = JSON.parse(String(init?.body || '{}')) as {raw: string};
+      capturedSentMime = decodeBase64Url(body.raw);
+      return new Response(JSON.stringify({id: 'sent-mcp-1', threadId: 't-mcp-1'}), {
+        status: 200,
+        headers: {'Content-Type': 'application/json'}},
+      );
+    }
+    return originalFetch(input, init);
+  }) as typeof fetch;
+
+  const minted = mintMcpAccessToken({
+    email: 'mcpuser@gmail.com',
+    name: 'MCP User',
+    googleAccessToken: 'mock-google-token',
+    googleExpiresAt: Date.now() + 3600_000,
+  });
+
+  const client = new Client({name: 'mcp-test-client', version: '1.0.0'});
+  const transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
+    requestInit: {
+      headers: {
+        Authorization: `Bearer ${minted.accessToken}`,
+      },
+    },
+  });
+
+  try {
+    await client.connect(transport);
+    const {tools} = await client.listTools();
+    const names = tools.map((t) => t.name).sort();
+    assert.deepEqual(names, [
+      'mailbox_create_draft',
+      'mailbox_create_label',
+      'mailbox_get_profile',
+      'mailbox_get_thread',
+      'mailbox_list_labels',
+      'mailbox_list_messages',
+      'mailbox_modify_messages',
+      'mailbox_search_messages',
+      'mailbox_send_email',
+    ]);
+
+    const profileRes = await client.callTool({name: 'mailbox_get_profile', arguments: {}});
+    const profileContent = profileRes.content as Array<{type: string; text: string}>;
+    const profileText = profileContent[0].text;
+    assert.equal(profileText.includes('mcpuser@gmail.com'), true, profileText);
+    assert.equal(profileText.includes('"messagesTotal": 420'), true, profileText);
+
+    const listRes = await client.callTool({
+      name: 'mailbox_list_messages',
+      arguments: {destination: 'PRIMARY', maxResults: 5},
+    });
+    const listContent = listRes.content as Array<{type: string; text: string}>;
+    const listText = listContent[0].text;
+    assert.equal(listText.includes('Latest Arrival'), true, listText);
+    assert.equal(new URL(capturedListQuery).searchParams.get('q'), '-in:spam -in:trash');
+
+    const badSendRes = await client.callTool({
+      name: 'mailbox_send_email',
+      arguments: {to: 'not-an-email', subject: 'Oops', body: 'Hello'},
+    });
+    assert.equal(badSendRes.isError, true);
+
+    const goodSendRes = await client.callTool({
+      name: 'mailbox_send_email',
+      arguments: {to: 'bob@example.com', subject: 'MCP Hello', body: 'Sent from ChatGPT MCP'},
+    });
+    assert.notEqual(goodSendRes.isError, true);
+    assert.equal(capturedSentMime.includes('To: bob@example.com'), true);
+    assert.equal(capturedSentMime.includes('Subject: MCP Hello'), true);
+  } finally {
+    await transport.close().catch(() => undefined);
+    globalThis.fetch = originalFetch;
+    server.close();
+  }
+});
+
+test('Thread endpoint resolves attachmentId-backed cid inline images into embedded data URIs', async () => {
+  const originalFetch = globalThis.fetch;
+  const {server, baseUrl} = await startTestServer();
+  const samplePngBase64Url = Buffer.from('fake-png-bytes').toString('base64url');
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith(`${baseUrl}/`)) {
+      return originalFetch(input, init);
+    }
+    if (url.includes('oauth2/v3/userinfo')) {
+      return new Response(
+        JSON.stringify({sub: '777', email: 'img@gmail.com', name: 'Img User', picture: ''}),
+        {status: 200, headers: {'Content-Type': 'application/json'}},
+      );
+    }
+    if (url.includes('/gmail/v1/users/me/threads/t-img')) {
+      return new Response(
+        JSON.stringify({
+          id: 't-img',
+          historyId: '101',
+          messages: [
+            {
+              id: 'm-img',
+              threadId: 't-img',
+              labelIds: ['INBOX'],
+              snippet: 'Image test',
+              internalDate: String(Date.now()),
+              payload: {
+                mimeType: 'multipart/related',
+                headers: [
+                  {name: 'From', value: 'Sender <s@example.com>'},
+                  {name: 'To', value: 'img@gmail.com'},
+                  {name: 'Subject', value: 'Inline Photo'},
+                ],
+                parts: [
+                  {
+                    mimeType: 'text/html',
+                    body: {
+                      data: encodeBase64Url('<p>Banner: <img src="cid:banner-cid@mail" /></p>'),
+                    },
+                  },
+                  {
+                    mimeType: 'image/png',
+                    filename: 'banner.png',
+                    headers: [
+                      {name: 'Content-ID', value: '<banner-cid@mail>'},
+                      {name: 'Content-Disposition', value: 'inline; filename="banner.png"'},
+                    ],
+                    body: {
+                      attachmentId: 'att-inline-1',
+                      size: 14,
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        {status: 200, headers: {'Content-Type': 'application/json'}},
+      );
+    }
+    if (url.includes('/gmail/v1/users/me/messages/m-img/attachments/att-inline-1')) {
+      return new Response(JSON.stringify({data: samplePngBase64Url, size: 14}), {
+        status: 200,
+        headers: {'Content-Type': 'application/json'},
+      });
+    }
+    return originalFetch(input, init);
+  }) as typeof fetch;
+
+  try {
+    const res = await originalFetch(`${baseUrl}/api/gmail/threads/t-img`, {
+      headers: {
+        Authorization: 'Bearer img-token',
+        'X-Account-Email': 'img@gmail.com',
+      },
+    });
+    assert.equal(res.status, 200);
+    const data = (await res.json()) as {messages: Array<{htmlBody: string}>};
+    assert.equal(data.messages[0].htmlBody.includes('data:image/png;base64,'), true);
+    assert.equal(data.messages[0].htmlBody.includes('cid:banner-cid@mail'), false);
   } finally {
     globalThis.fetch = originalFetch;
     server.close();

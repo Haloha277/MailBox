@@ -141,6 +141,13 @@ export function createRateLimiter(options: {windowMs: number; maxRequests: numbe
   };
 }
 
+const CAPACITOR_ORIGINS = new Set([
+  'capacitor://localhost',
+  'ionic://localhost',
+  'http://localhost',
+  'https://localhost',
+]);
+
 export function verifyCsrfAndOrigin(req: Request, res: Response, next: NextFunction) {
   const mutatingMethods = ['POST', 'PUT', 'PATCH', 'DELETE'];
   if (mutatingMethods.includes(req.method.toUpperCase())) {
@@ -155,7 +162,7 @@ export function verifyCsrfAndOrigin(req: Request, res: Response, next: NextFunct
   }
 
   const origin = req.headers.origin;
-  if (origin) {
+  if (origin && !CAPACITOR_ORIGINS.has(origin)) {
     try {
       const originHost = new URL(origin).host;
       const forwardedHost =

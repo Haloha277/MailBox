@@ -5,6 +5,37 @@ export interface SanitizedEmailResult {
   hasBlockedExternalImages: boolean;
 }
 
+const DATA_IMAGE_ALLOWED_RE =
+  /^data:image\/(png|jpe?g|gif|webp|bmp|avif|x-icon);base64,/i;
+
+function normalizeLazyImagesBeforeSanitize(rawHtml: string): string {
+  try {
+    const preDoc = new DOMParser().parseFromString(rawHtml, 'text/html');
+    preDoc.querySelectorAll('img').forEach((img) => {
+      const currentSrc = (img.getAttribute('src') || '').trim();
+      const lazySrc =
+        img.getAttribute('data-src') ||
+        img.getAttribute('data-original') ||
+        img.getAttribute('data-url') ||
+        '';
+      const cleanedLazy = lazySrc.trim();
+      if (
+        cleanedLazy &&
+        (/^https?:\/\//i.test(cleanedLazy) || cleanedLazy.startsWith('//')) &&
+        (!currentSrc ||
+          currentSrc.startsWith('data:image/gif') ||
+          currentSrc.includes('spacer') ||
+          currentSrc.includes('blank'))
+      ) {
+        img.setAttribute('src', cleanedLazy);
+      }
+    });
+    return preDoc.body.innerHTML;
+  } catch {
+    return rawHtml;
+  }
+}
+
 export function sanitizeEmailHtml(
   rawHtml: string,
   options: {allowExternalImages: boolean},
@@ -14,8 +45,9 @@ export function sanitizeEmailHtml(
   }
 
   let hasBlockedExternalImages = false;
+  const normalizedHtml = normalizeLazyImagesBeforeSanitize(rawHtml);
 
-  const clean = DOMPurify.sanitize(rawHtml, {
+  const clean = DOMPurify.sanitize(normalizedHtml, {
     USE_PROFILES: {html: true},
     FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'meta', 'base'],
     FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'onblur', 'srcdoc'],
@@ -23,7 +55,7 @@ export function sanitizeEmailHtml(
     ALLOW_DATA_ATTR: false,
   });
 
-  // Parse sanitized fragment to safely rewrite links and optionally block external images
+  // Parse sanitized fragment to safely rewrite links and handle external/inline images
   const doc = new DOMParser().parseFromString(clean, 'text/html');
 
   const anchors = doc.querySelectorAll('a');
@@ -39,12 +71,21 @@ export function sanitizeEmailHtml(
 
   const images = doc.querySelectorAll('img');
   images.forEach((img) => {
-    const src = (img.getAttribute('src') || '').trim();
+    let src = (img.getAttribute('src') || '').trim();
     if (/^(javascript|vbscript):/i.test(src)) {
       img.remove();
       return;
     }
-    const isExternal = /^https?:\/\//i.test(src) || src.startsWith('//');
+    if (src.startsWith('data:') && !DATA_IMAGE_ALLOWED_RE.test(src)) {
+      img.remove();
+      return;
+    }
+    if (src.startsWith('//')) {
+      src = `https:${src}`;
+      img.setAttribute('src', src);
+    }
+
+    const isExternal = /^https?:\/\//i.test(src);
     if (isExternal && !options.allowExternalImages) {
       hasBlockedExternalImages = true;
       img.removeAttribute('src');
@@ -52,8 +93,11 @@ export function sanitizeEmailHtml(
       img.className =
         'inline-block rounded border border-dashed border-neutral-500/40 px-2 py-1 text-xs text-neutral-400';
     } else {
-      img.setAttribute('referrerpolicy', 'no-referrer');
+      if (isExternal) {
+        img.setAttribute('referrerpolicy', 'no-referrer');
+      }
       img.setAttribute('loading', 'lazy');
+      img.setAttribute('decoding', 'async');
     }
   });
 

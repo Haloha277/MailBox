@@ -13,6 +13,7 @@ import {
   subscribeFirebaseAuth,
   syncServerSwitchAccount,
 } from '../services/firebaseAuth.ts';
+import {API_CREDENTIALS, apiUrl} from '../utils/apiUrl.ts';
 
 const KNOWN_ACCOUNTS_STORAGE_KEY = 'mailbox_known_accounts_v1';
 const ACTIVE_ACCOUNT_STORAGE_KEY = 'mailbox_active_account_v1';
@@ -278,7 +279,7 @@ export const AccountsProvider: React.FC<{children: React.ReactNode}> = ({childre
       const isEmbedded = typeof window !== 'undefined' && window.self !== window.top;
       if (offlineOAuthEnabled && !isEmbedded) {
         const qs = loginHint ? `?login_hint=${encodeURIComponent(loginHint)}` : '';
-        window.location.assign(`/api/auth/google/start${qs}`);
+        window.location.assign(apiUrl(`/api/auth/google/start${qs}`));
         return;
       }
 
@@ -357,9 +358,9 @@ export const AccountsProvider: React.FC<{children: React.ReactNode}> = ({childre
         if (token) {
           headers.Authorization = `Bearer ${token}`;
         }
-        const res = await fetch('/api/auth/revoke', {
+        const res = await fetch(apiUrl('/api/auth/revoke'), {
           method: 'POST',
-          credentials: 'same-origin',
+          credentials: API_CREDENTIALS,
           headers,
         });
         if (!res.ok) {

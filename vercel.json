@@ -4,11 +4,27 @@
   "outputDirectory": "dist",
   "rewrites": [
     {
+      "source": "/mcp",
+      "destination": "/api/index.ts"
+    },
+    {
+      "source": "/mcp/(.*)",
+      "destination": "/api/index.ts"
+    },
+    {
+      "source": "/.well-known/(.*)",
+      "destination": "/api/index.ts"
+    },
+    {
+      "source": "/oauth/(.*)",
+      "destination": "/api/index.ts"
+    },
+    {
       "source": "/api/(.*)",
       "destination": "/api/index.ts"
     },
     {
-      "source": "/((?!api/|assets/|pwa-|apple-touch-icon|icon\\.svg|sw\\.js|workbox-|manifest\\.webmanifest).*)",
+      "source": "/((?!api/|mcp|\\.well-known/|oauth/|assets/|pwa-|apple-touch-icon|icon\\.svg|sw\\.js|workbox-|manifest\\.webmanifest).*)",
       "destination": "/index.html"
     }
   ],

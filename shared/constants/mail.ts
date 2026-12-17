@@ -13,7 +13,7 @@ export const SYSTEM_LABEL_QUERY_MAP: Record<
   SystemDestination,
   {labelIds?: string[]; q?: string}
 > = {
-  PRIMARY: {labelIds: ['INBOX', 'CATEGORY_PERSONAL']},
+  PRIMARY: {q: '-in:spam -in:trash'},
   PROMOTIONS: {labelIds: ['INBOX', 'CATEGORY_PROMOTIONS']},
   SOCIAL: {labelIds: ['INBOX', 'CATEGORY_SOCIAL']},
   UPDATES: {labelIds: ['INBOX', 'CATEGORY_UPDATES']},
@@ -35,7 +35,7 @@ export const DEFAULT_SETTINGS: MailBoxSettings = {
   defaultDestination: 'PRIMARY',
   autoSyncIntervalSec: 60,
   desktopNotifications: false,
-  externalImagesPolicy: 'ask',
+  externalImagesPolicy: 'always',
   signature: '',
   hideBottomNavOnScroll: true,
   desktopSplitView: true,

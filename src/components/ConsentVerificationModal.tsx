@@ -2,6 +2,7 @@ import React, {useState} from 'react';
 import {CheckSquare, KeyRound, LogOut, MailCheck, RefreshCw, ShieldCheck, Square} from 'lucide-react';
 import {MAILBOX_BRAND_LOGO} from '../../shared/constants/mail.ts';
 import {useAccounts} from '../contexts/AccountsContext.tsx';
+import {API_CREDENTIALS, apiUrl} from '../utils/apiUrl.ts';
 
 export const ConsentVerificationModal: React.FC = () => {
   const {
@@ -33,9 +34,9 @@ export const ConsentVerificationModal: React.FC = () => {
     setError(null);
     setInfo(null);
     try {
-      const res = await fetch('/api/auth/challenge', {
+      const res = await fetch(apiUrl('/api/auth/challenge'), {
         method: 'POST',
-        credentials: 'same-origin',
+        credentials: API_CREDENTIALS,
         headers: {
           Authorization: `Bearer ${token}`,
           'X-Account-Email': activeAccount.email,
@@ -84,9 +85,9 @@ export const ConsentVerificationModal: React.FC = () => {
     setVerifying(true);
     setError(null);
     try {
-      const res = await fetch('/api/auth/verify-challenge', {
+      const res = await fetch(apiUrl('/api/auth/verify-challenge'), {
         method: 'POST',
-        credentials: 'same-origin',
+        credentials: API_CREDENTIALS,
         headers: {
           Authorization: `Bearer ${token}`,
           'X-Account-Email': activeAccount.email,
