@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#121316"/>
+  <path d="M104 374V184c0-22.091 17.909-40 40-40h10.5c10.8 0 21.15 4.37 28.7 12.1L256 230.5l72.8-74.4c7.55-7.73 17.9-12.1 28.7-12.1H368c22.091 0 40 17.909 40 40v190h-74V249l-78 78-78-78v125h-74z" fill="url(#mailboxGrad)"/>
+  <defs>
+    <linearGradient id="mailboxGrad" x1="104" y1="144" x2="408" y2="374" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4285F4"/>
+      <stop offset="35%" stop-color="#EA4335"/>
+      <stop offset="72%" stop-color="#FBBC05"/>
+      <stop offset="100%" stop-color="#34A853"/>
+    </linearGradient>
+  </defs>
+</svg>

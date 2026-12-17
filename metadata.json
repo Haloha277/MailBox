@@ -1,0 +1,6 @@
+{
+  "name": "MailBox",
+  "description": "Independent web-based email client powered by the official Gmail API with multi-account support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
