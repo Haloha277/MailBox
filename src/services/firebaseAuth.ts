@@ -12,6 +12,7 @@ import {
 import firebaseConfig from '../../firebase-applet-config.json';
 import {MAILBOX_SCOPES} from '../../shared/constants/mail.ts';
 import {API_CREDENTIALS, apiUrl} from '../utils/apiUrl.ts';
+import type {SecurityMethodSummary} from './securityMethodsApi.ts';
 
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 const auth = getAuth(app);
@@ -114,6 +115,7 @@ export interface ServerSessionSnapshot {
   tokens: Record<string, string>;
   consentedEmails: string[];
   offlineOAuthEnabled: boolean;
+  securityMethods?: Record<string, SecurityMethodSummary>;
 }
 
 export async function fetchServerSession(): Promise<ServerSessionSnapshot | null> {

@@ -29,6 +29,7 @@ import {useAccounts} from '../contexts/AccountsContext.tsx';
 import {useSettings} from '../contexts/SettingsContext.tsx';
 import {sanitizeEmailHtml} from '../utils/sanitizeHtml.ts';
 import {ConfirmDialog} from './ConfirmDialog.tsx';
+import {CustomDropdown} from './CustomDropdown.tsx';
 
 export interface ComposeInitialState {
   mode: 'new' | 'reply' | 'replyAll' | 'forward' | 'draft';
@@ -321,7 +322,7 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
                 </button>
 
                 {showMenu && (
-                  <div className="absolute right-0 top-11 z-20 w-56 rounded-2xl bg-white dark:bg-[#25262B] border border-black/10 dark:border-white/10 py-1.5 shadow-2xl">
+                  <div className="mailbox-dropdown-panel absolute right-0 top-11 z-20 w-56 rounded-2xl bg-white/95 dark:bg-[#22242B]/95 backdrop-blur-xl border border-black/10 dark:border-white/12 p-1.5 shadow-xl shadow-black/15 dark:shadow-black/50">
                     <button
                       type="button"
                       onClick={() => {
@@ -396,21 +397,20 @@ export const ComposeModal: React.FC<ComposeModalProps> = ({
                 {t('from')}
               </span>
               {availableSenderAccounts.length > 1 ? (
-                <select
+                <CustomDropdown
+                  ariaLabel="Sender account"
+                  variant="minimal"
+                  align="left"
+                  menuMinWidth={260}
                   value={fromEmail}
-                  onChange={(e) => setFromEmail(e.target.value)}
-                  className="flex-1 bg-transparent text-[#1F1F1F] dark:text-[#E8EAED] outline-none"
-                >
-                  {availableSenderAccounts.map((acc) => (
-                    <option
-                      key={acc.email}
-                      value={acc.email}
-                      className="bg-white dark:bg-[#1E1F24]"
-                    >
-                      {acc.email}
-                    </option>
-                  ))}
-                </select>
+                  onChange={setFromEmail}
+                  options={availableSenderAccounts.map((acc) => ({
+                    value: acc.email,
+                    label: acc.email,
+                    description: acc.name,
+                  }))}
+                  className="flex-1 justify-between"
+                />
               ) : (
                 <span className="truncate text-[#1F1F1F] dark:text-[#E8EAED]">{fromEmail}</span>
               )}

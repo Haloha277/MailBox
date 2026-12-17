@@ -1,4 +1,4 @@
-import React, {useState} from 'react';
+import React, {useEffect, useState} from 'react';
 import {
   ArrowLeft,
   Bell,
@@ -6,6 +6,7 @@ import {
   Check,
   Clock,
   Copy,
+  Fingerprint,
   Globe,
   HardDrive,
   Image as ImageIcon,
@@ -17,15 +18,28 @@ import {
   Mail,
   Palette,
   PenLine,
+  QrCode,
   Shield,
   ShieldAlert,
+  Smartphone,
+  Trash2,
   UserPlus,
 } from 'lucide-react';
 import {MAILBOX_BRAND_LOGO} from '../../shared/constants/mail.ts';
 import {useAccounts} from '../contexts/AccountsContext.tsx';
 import {useSettings} from '../contexts/SettingsContext.tsx';
+import {
+  disableTotpAuthenticator,
+  enableTotpAuthenticator,
+  fetchSecurityMethodStatus,
+  isWebAuthnSupported,
+  registerFingerprintPasskey,
+  removeFingerprintPasskey,
+  setupTotpAuthenticator,
+} from '../services/securityMethodsApi.ts';
 import {API_BASE_URL, API_CREDENTIALS, apiUrl} from '../utils/apiUrl.ts';
 import {ConfirmDialog} from './ConfirmDialog.tsx';
+import {CustomDropdown} from './CustomDropdown.tsx';
 import {PWAInstallButton} from './PWAInstallButton.tsx';
 
 interface SettingsViewProps {
@@ -37,32 +51,167 @@ export const SettingsView: React.FC<SettingsViewProps> = ({onBack, onOpenPrivacy
   const {
     accounts,
     activeAccount,
+    securityMethods,
     connectAccount,
     switchAccount,
     signOutAccount,
     signOutAll,
     disconnectAuthorization,
+    updateSecurityMethodsForAccount,
     getAccessToken,
   } = useAccounts();
   const {settings, updateSettings, resetLocalCache, t} = useSettings();
   const [notice, setNotice] = useState<string | null>(null);
   const [mcpToken, setMcpToken] = useState<string | null>(null);
   const [mcpLoading, setMcpLoading] = useState(false);
-  const [copiedField, setCopiedField] = useState<'endpoint' | 'token' | null>(null);
+  const [copiedField, setCopiedField] = useState<'endpoint' | 'token' | 'totp' | null>(null);
+  const [secLoading, setSecLoading] = useState(false);
+  const [totpSetup, setTotpSetup] = useState<{
+    secretBase32: string;
+    qrDataUrl: string;
+    setupToken: string;
+  } | null>(null);
+  const [totpCodeInput, setTotpCodeInput] = useState('');
   const [confirmAction, setConfirmAction] = useState<{
     type: 'CLEAR_CACHE' | 'SIGN_OUT' | 'REVOKE';
     email?: string;
   } | null>(null);
 
+  const activeEmail = activeAccount?.email.toLowerCase() || '';
+  const activeSecurity = activeEmail ? securityMethods[activeEmail] : undefined;
+  const webAuthnAvailable = isWebAuthnSupported();
+
+  useEffect(() => {
+    if (!activeEmail) return;
+    const token = getAccessToken(activeEmail);
+    if (!token) return;
+    let mounted = true;
+    fetchSecurityMethodStatus(activeEmail, token)
+      .then((summary) => {
+        if (mounted) updateSecurityMethodsForAccount(activeEmail, summary);
+      })
+      .catch(() => undefined);
+    return () => {
+      mounted = false;
+    };
+  }, [activeEmail, getAccessToken, updateSecurityMethodsForAccount]);
+
   const mcpEndpointUrl = `${API_BASE_URL || (typeof window !== 'undefined' ? window.location.origin : '')}/mcp`;
 
-  const handleCopyText = async (value: string, field: 'endpoint' | 'token') => {
+  const handleCopyText = async (value: string, field: 'endpoint' | 'token' | 'totp') => {
     try {
       await navigator.clipboard.writeText(value);
       setCopiedField(field);
       setTimeout(() => setCopiedField(null), 2000);
     } catch {
       setNotice('Could not copy automatically. Please copy the value manually.');
+    }
+  };
+
+  const handleAddFingerprint = async () => {
+    if (!activeAccount) return;
+    const token = getAccessToken(activeAccount.email);
+    if (!token) {
+      setNotice('Please sign in again to add a Fingerprint passkey.');
+      return;
+    }
+    setSecLoading(true);
+    try {
+      const updated = await registerFingerprintPasskey(activeAccount.email, token);
+      updateSecurityMethodsForAccount(activeAccount.email, updated);
+      setNotice('Fingerprint / Biometric passkey registered for instant unlock.');
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Unable to register Fingerprint.');
+    } finally {
+      setSecLoading(false);
+    }
+  };
+
+  const handleRemovePasskey = async (credentialId: string) => {
+    if (!activeAccount) return;
+    const token = getAccessToken(activeAccount.email);
+    if (!token) return;
+    setSecLoading(true);
+    try {
+      const updated = await removeFingerprintPasskey(activeAccount.email, token, credentialId);
+      updateSecurityMethodsForAccount(activeAccount.email, updated);
+      setNotice('Biometric passkey removed.');
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Unable to remove passkey.');
+    } finally {
+      setSecLoading(false);
+    }
+  };
+
+  const handleStartTotpSetup = async () => {
+    if (!activeAccount) return;
+    const token = getAccessToken(activeAccount.email);
+    if (!token) {
+      setNotice('Please sign in again to set up Authenticator.');
+      return;
+    }
+    setSecLoading(true);
+    try {
+      const setup = await setupTotpAuthenticator(activeAccount.email, token);
+      setTotpSetup({
+        secretBase32: setup.secretBase32,
+        qrDataUrl: setup.qrDataUrl,
+        setupToken: setup.setupToken,
+      });
+      setTotpCodeInput('');
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Unable to start Authenticator setup.');
+    } finally {
+      setSecLoading(false);
+    }
+  };
+
+  const handleConfirmTotpEnable = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeAccount || !totpSetup) return;
+    const token = getAccessToken(activeAccount.email);
+    if (!token) return;
+    const cleaned = totpCodeInput.replace(/\D/g, '').slice(0, 6);
+    if (cleaned.length !== 6) {
+      setNotice('Enter the 6-digit code shown in your Authenticator app.');
+      return;
+    }
+    setSecLoading(true);
+    try {
+      const res = await enableTotpAuthenticator(
+        activeAccount.email,
+        token,
+        cleaned,
+        totpSetup.setupToken,
+      );
+      updateSecurityMethodsForAccount(activeAccount.email, res.security);
+      setTotpSetup(null);
+      setTotpCodeInput('');
+      setNotice('Authenticator App verification enabled.');
+    } catch (err) {
+      const typed = err as Error & {retrySetupToken?: string};
+      if (typed.retrySetupToken) {
+        setTotpSetup({...totpSetup, setupToken: typed.retrySetupToken});
+      }
+      setNotice(typed.message || 'Invalid Authenticator code.');
+    } finally {
+      setSecLoading(false);
+    }
+  };
+
+  const handleDisableTotp = async () => {
+    if (!activeAccount) return;
+    const token = getAccessToken(activeAccount.email);
+    if (!token) return;
+    setSecLoading(true);
+    try {
+      const updated = await disableTotpAuthenticator(activeAccount.email, token);
+      updateSecurityMethodsForAccount(activeAccount.email, updated);
+      setNotice('Authenticator App disabled for this account.');
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Unable to disable Authenticator.');
+    } finally {
+      setSecLoading(false);
     }
   };
 
@@ -89,13 +238,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({onBack, onOpenPrivacy
         },
       });
       const data = (await res.json().catch(() => ({}))) as {
+        token?: string;
         accessToken?: string;
         error?: string;
       };
-      if (!res.ok || !data.accessToken) {
+      const resolvedToken = data.token || data.accessToken;
+      if (!res.ok || !resolvedToken) {
         throw new Error(data.error || 'Failed to generate MCP Bearer token.');
       }
-      setMcpToken(data.accessToken);
+      setMcpToken(resolvedToken);
       setNotice('MCP Bearer token generated for your active account.');
     } catch (err) {
       setNotice(err instanceof Error ? err.message : 'Unable to generate MCP Bearer token.');
@@ -268,6 +419,178 @@ export const SettingsView: React.FC<SettingsViewProps> = ({onBack, onOpenPrivacy
             </div>
           </section>
 
+          {/* Login & Verification Methods */}
+          {activeAccount && (
+            <section className="space-y-2">
+              <h2 className="px-2 text-xs font-semibold text-[#444746] dark:text-[#9AA0A6]">
+                Login &amp; Verification Methods
+              </h2>
+              <div className="space-y-0.5 rounded-3xl overflow-hidden">
+                {/* Fingerprint / Passkey */}
+                <div className="bg-white dark:bg-[#1E1F24] px-4 py-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-3.5">
+                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#C2E7FF] text-[#001D35]">
+                        <Fingerprint className="h-5 w-5" />
+                      </div>
+                      <div>
+                        <p className="text-sm font-medium">Fingerprint / Biometric Passkey</p>
+                        <p className="text-xs text-[#444746] dark:text-[#9AA0A6]">
+                          {activeSecurity?.passkeyCount
+                            ? `${activeSecurity.passkeyCount} biometric passkey registered on this browser`
+                            : 'Unlock MailBox with device Fingerprint or Face Lock without Gmail code'}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!webAuthnAvailable || secLoading}
+                      onClick={handleAddFingerprint}
+                      className="rounded-full bg-[#0B57D0] dark:bg-[#A8C7FA] px-4 py-2 text-xs font-semibold text-white dark:text-[#062E6F] hover:opacity-95 disabled:opacity-45"
+                    >
+                      {webAuthnAvailable ? 'Add Fingerprint' : 'Unsupported'}
+                    </button>
+                  </div>
+
+                  {activeSecurity && activeSecurity.passkeys.length > 0 && (
+                    <div className="space-y-1.5 pt-1">
+                      {activeSecurity.passkeys.map((pk) => (
+                        <div
+                          key={pk.credentialId}
+                          className="flex items-center justify-between gap-2 rounded-2xl bg-[#F6F8FC] dark:bg-[#28292E] px-3 py-2 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <p className="truncate font-medium">{pk.label}</p>
+                            <p className="text-[11px] text-[#444746] dark:text-[#9AA0A6]">
+                              Added {new Date(pk.createdAt).toLocaleDateString()}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={secLoading}
+                            onClick={() => handleRemovePasskey(pk.credentialId)}
+                            title="Remove passkey"
+                            className="flex h-8 w-8 items-center justify-center rounded-full text-red-600 dark:text-[#F2B8B5] hover:bg-black/5 dark:hover:bg-white/10"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Authenticator App (TOTP) */}
+                <div className="bg-white dark:bg-[#1E1F24] px-4 py-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-3.5">
+                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#A7E8A5] text-[#07300A]">
+                        <Smartphone className="h-5 w-5" />
+                      </div>
+                      <div>
+                        <p className="text-sm font-medium">Authenticator App (6-digit code)</p>
+                        <p className="text-xs text-[#444746] dark:text-[#9AA0A6]">
+                          {activeSecurity?.hasTotp
+                            ? 'Active · Enter 6-digit codes from Google Authenticator / Authy'
+                            : 'Verify login directly with an Authenticator app instead of Gmail'}
+                        </p>
+                      </div>
+                    </div>
+
+                    {activeSecurity?.hasTotp ? (
+                      <button
+                        type="button"
+                        disabled={secLoading}
+                        onClick={handleDisableTotp}
+                        className="rounded-full bg-red-500/10 px-3.5 py-2 text-xs font-medium text-red-600 dark:text-[#F2B8B5]"
+                      >
+                        Disable
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={secLoading}
+                        onClick={handleStartTotpSetup}
+                        className="inline-flex items-center gap-1.5 rounded-full bg-[#EDF2FA] dark:bg-[#28292E] px-4 py-2 text-xs font-semibold hover:opacity-90"
+                      >
+                        <QrCode className="h-3.5 w-3.5" />
+                        <span>{totpSetup ? 'Regenerate QR' : 'Set up Authenticator'}</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {totpSetup && (
+                    <form
+                      onSubmit={handleConfirmTotpEnable}
+                      className="rounded-2xl bg-[#F6F8FC] dark:bg-[#17181C] p-3.5 space-y-3 border border-black/8 dark:border-white/8"
+                    >
+                      <div className="flex flex-col sm:flex-row items-center gap-4">
+                        <img
+                          src={totpSetup.qrDataUrl}
+                          alt="Authenticator QR Code"
+                          className="h-24 w-24 rounded-xl bg-white p-1 shrink-0"
+                        />
+                        <div className="min-w-0 flex-1 space-y-2">
+                          <p className="text-xs font-medium">
+                            Scan QR or copy setup key into your Authenticator app:
+                          </p>
+                          <div className="flex items-center gap-2 rounded-xl bg-white dark:bg-[#28292E] px-2.5 py-1.5 border border-black/8 dark:border-white/10">
+                            <code className="flex-1 truncate font-mono text-[11px]">
+                              {totpSetup.secretBase32}
+                            </code>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyText(totpSetup.secretBase32, 'totp')}
+                              className="inline-flex items-center gap-1 rounded-lg bg-[#EDF2FA] dark:bg-[#1E1F24] px-2 py-1 text-[11px] font-medium shrink-0"
+                            >
+                              {copiedField === 'totp' ? (
+                                <>
+                                  <Check className="h-3 w-3 text-emerald-500" />
+                                  <span>Copied</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="h-3 w-3" />
+                                  <span>Copy</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={8}
+                          value={totpCodeInput}
+                          onChange={(e) => setTotpCodeInput(e.target.value)}
+                          placeholder="6-digit code"
+                          className="flex-1 min-w-[140px] rounded-xl bg-white dark:bg-[#28292E] border border-black/10 dark:border-white/12 px-3 py-2 font-mono text-sm tracking-[0.2em] outline-none"
+                        />
+                        <button
+                          type="submit"
+                          disabled={secLoading}
+                          className="rounded-full bg-[#0B57D0] dark:bg-[#A8C7FA] px-4 py-2 text-xs font-semibold text-white dark:text-[#062E6F]"
+                        >
+                          Activate
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setTotpSetup(null)}
+                          className="rounded-full px-3 py-2 text-xs text-[#444746] dark:text-[#9AA0A6]"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              </div>
+            </section>
+          )}
+
           {/* Notifications & Sync */}
           <section className="space-y-2">
             <h2 className="px-2 text-xs font-semibold text-[#444746] dark:text-[#9AA0A6]">
@@ -317,16 +640,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({onBack, onOpenPrivacy
                     </p>
                   </div>
                 </div>
-                <select
+                <CustomDropdown
+                  ariaLabel="Polling sync interval"
                   value={settings.autoSyncIntervalSec}
-                  onChange={(e) => updateSettings({autoSyncIntervalSec: Number(e.target.value)})}
-                  className="rounded-xl bg-[#EDF2FA] dark:bg-[#28292E] px-3 py-1.5 text-xs font-medium outline-none"
-                >
-                  <option value={0}>Manual only</option>
-                  <option value={30}>Every 30s</option>
-                  <option value={60}>Every 60s</option>
-                  <option value={300}>Every 5 min</option>
-                </select>
+                  onChange={(val) => updateSettings({autoSyncIntervalSec: Number(val)})}
+                  menuMinWidth={170}
+                  options={[
+                    {value: 0, label: 'Manual only', description: 'Check only when pulled'},
+                    {value: 30, label: 'Every 30s', description: 'Fastest background sync'},
+                    {value: 60, label: 'Every 60s', description: 'Balanced battery & speed'},
+                    {value: 300, label: 'Every 5 min', description: 'Low background usage'},
+                  ]}
+                />
               </div>
             </div>
           </section>
@@ -349,16 +674,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({onBack, onOpenPrivacy
                     </p>
                   </div>
                 </div>
-                <select
+                <CustomDropdown
+                  ariaLabel="Default inbox view"
                   value={settings.defaultDestination}
-                  onChange={(e) =>
-                    updateSettings({defaultDestination: e.target.value as 'PRIMARY' | 'ALL'})
-                  }
-                  className="rounded-xl bg-[#EDF2FA] dark:bg-[#28292E] px-3 py-1.5 text-xs font-medium outline-none"
-                >
-                  <option value="PRIMARY">Primary</option>
-                  <option value="ALL">All mail</option>
-                </select>
+                  onChange={(val) => updateSettings({defaultDestination: val as 'PRIMARY' | 'ALL'})}
+                  menuMinWidth={180}
+                  options={[
+                    {value: 'PRIMARY', label: 'Primary', description: 'All non-spam, non-trash mail'},
+                    {value: 'ALL', label: 'All mail', description: 'Complete mailbox archive'},
+                  ]}
+                />
               </div>
 
               <div className="flex items-center justify-between gap-3 bg-white dark:bg-[#1E1F24] px-4 py-3.5">
@@ -373,16 +698,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({onBack, onOpenPrivacy
                     </p>
                   </div>
                 </div>
-                <select
+                <CustomDropdown
+                  ariaLabel="External email images policy"
                   value={settings.externalImagesPolicy}
-                  onChange={(e) =>
-                    updateSettings({externalImagesPolicy: e.target.value as 'ask' | 'always'})
+                  onChange={(val) =>
+                    updateSettings({externalImagesPolicy: val as 'ask' | 'always'})
                   }
-                  className="rounded-xl bg-[#EDF2FA] dark:bg-[#28292E] px-3 py-1.5 text-xs font-medium outline-none"
-                >
-                  <option value="ask">Ask before showing</option>
-                  <option value="always">Always show</option>
-                </select>
+                  menuMinWidth={190}
+                  options={[
+                    {value: 'always', label: 'Always show', description: 'Load email photos right away'},
+                    {value: 'ask', label: 'Ask before showing', description: 'Block remote trackers first'},
+                  ]}
+                />
               </div>
 
               <div className="hidden lg:flex items-center justify-between gap-3 bg-white dark:bg-[#1E1F24] px-4 py-3.5">
@@ -467,17 +794,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({onBack, onOpenPrivacy
                     </p>
                   </div>
                 </div>
-                <select
+                <CustomDropdown
+                  ariaLabel="Theme"
                   value={settings.theme}
-                  onChange={(e) =>
-                    updateSettings({theme: e.target.value as 'dark' | 'light' | 'system'})
+                  onChange={(val) =>
+                    updateSettings({theme: val as 'dark' | 'light' | 'system'})
                   }
-                  className="rounded-xl bg-[#EDF2FA] dark:bg-[#28292E] px-3 py-1.5 text-xs font-medium outline-none"
-                >
-                  <option value="dark">Dark</option>
-                  <option value="light">Light</option>
-                  <option value="system">System</option>
-                </select>
+                  menuMinWidth={165}
+                  options={[
+                    {value: 'dark', label: 'Dark', description: 'Low-glare dark workspace'},
+                    {value: 'light', label: 'Light', description: 'Bright daylight palette'},
+                    {value: 'system', label: 'System', description: 'Match OS appearance'},
+                  ]}
+                />
               </div>
 
               <div className="flex items-center justify-between gap-3 bg-white dark:bg-[#1E1F24] px-4 py-3.5">
@@ -492,14 +821,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({onBack, onOpenPrivacy
                     </p>
                   </div>
                 </div>
-                <select
+                <CustomDropdown
+                  ariaLabel="Language"
                   value={settings.language}
-                  onChange={(e) => updateSettings({language: e.target.value as 'en' | 'id'})}
-                  className="rounded-xl bg-[#EDF2FA] dark:bg-[#28292E] px-3 py-1.5 text-xs font-medium outline-none"
-                >
-                  <option value="en">English</option>
-                  <option value="id">Bahasa Indonesia</option>
-                </select>
+                  onChange={(val) => updateSettings({language: val as 'en' | 'id'})}
+                  menuMinWidth={185}
+                  options={[
+                    {value: 'en', label: 'English'},
+                    {value: 'id', label: 'Bahasa Indonesia'},
+                  ]}
+                />
               </div>
 
               <div className="flex lg:hidden items-center justify-between gap-3 bg-white dark:bg-[#1E1F24] px-4 py-3.5">

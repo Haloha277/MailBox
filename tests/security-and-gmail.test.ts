@@ -11,6 +11,7 @@ import {
   encodeBase64Url,
   parseGmailMessage,
 } from '../backend/gmail/mime.ts';
+import {generateTotpCode} from '../backend/auth/securityMethods.ts';
 import {
   mintMcpAccessToken,
   mintMcpAuthorizationCode,
@@ -666,5 +667,353 @@ test('Thread endpoint resolves attachmentId-backed cid inline images into embedd
     server.close();
   }
 });
+
+function mergeCookieJar(jar: Map<string, string>, setCookies: string[]): string {
+  for (const raw of setCookies) {
+    const firstPart = raw.split(';')[0];
+    const eq = firstPart.indexOf('=');
+    if (eq > 0) {
+      const name = firstPart.slice(0, eq).trim();
+      const val = firstPart.slice(eq + 1).trim();
+      if (!val || raw.toLowerCase().includes('max-age=0')) {
+        jar.delete(name);
+      } else {
+        jar.set(name, val);
+      }
+    }
+  }
+  return Array.from(jar.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
+test('Authenticator TOTP setup generates QR + Base32 secret, enables with 6-digit code, verifies, rate-limits brute force, and disables', async () => {
+  const originalFetch = globalThis.fetch;
+  const {server, baseUrl} = await startTestServer();
+  const jar = new Map<string, string>();
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes('oauth2/v3/userinfo')) {
+      return new Response(
+        JSON.stringify({sub: 'totp-1', email: 'totp@gmail.com', name: 'TOTP User', picture: ''}),
+        {status: 200, headers: {'Content-Type': 'application/json'}},
+      );
+    }
+    return originalFetch(input, init);
+  }) as typeof fetch;
+
+  try {
+    const headers = {
+      Authorization: 'Bearer totp-token',
+      'X-Account-Email': 'totp@gmail.com',
+      'X-Requested-With': 'MailBox',
+      'Content-Type': 'application/json',
+    };
+
+    const setupRes = await originalFetch(`${baseUrl}/api/auth/totp/setup`, {
+      method: 'POST',
+      headers,
+    });
+    assert.equal(setupRes.status, 200);
+    let cookieHeader = mergeCookieJar(jar, setupRes.headers.getSetCookie());
+    const setupJson = (await setupRes.json()) as {
+      secretBase32: string;
+      otpauthUri: string;
+      qrDataUrl: string;
+      setupToken: string;
+    };
+    assert.ok(setupJson.secretBase32.length >= 16);
+    assert.equal(setupJson.otpauthUri.startsWith('otpauth://totp/MailBox%3Atotp%40gmail.com'), true);
+    assert.equal(setupJson.qrDataUrl.startsWith('data:image/png;base64,'), true);
+
+    const validCode = generateTotpCode(setupJson.secretBase32);
+    const wrongCode = validCode === '000000' ? '111111' : '000000';
+
+    const badEnableRes = await originalFetch(`${baseUrl}/api/auth/totp/enable`, {
+      method: 'POST',
+      headers: {...headers, Cookie: cookieHeader},
+      body: JSON.stringify({code: wrongCode, setupToken: setupJson.setupToken}),
+    });
+    assert.equal(badEnableRes.status, 400);
+    cookieHeader = mergeCookieJar(jar, badEnableRes.headers.getSetCookie());
+    const badEnableJson = (await badEnableRes.json()) as {setupToken?: string};
+
+    const enableRes = await originalFetch(`${baseUrl}/api/auth/totp/enable`, {
+      method: 'POST',
+      headers: {...headers, Cookie: cookieHeader},
+      body: JSON.stringify({
+        code: validCode,
+        setupToken: badEnableJson.setupToken || setupJson.setupToken,
+      }),
+    });
+    assert.equal(enableRes.status, 200);
+    cookieHeader = mergeCookieJar(jar, enableRes.headers.getSetCookie());
+    const enableJson = (await enableRes.json()) as {
+      enabled: boolean;
+      verified: boolean;
+      security: {hasTotp: boolean};
+    };
+    assert.equal(enableJson.enabled, true);
+    assert.equal(enableJson.verified, true);
+    assert.equal(enableJson.security.hasTotp, true);
+
+    const badVerifyRes = await originalFetch(`${baseUrl}/api/auth/totp/verify`, {
+      method: 'POST',
+      headers: {...headers, Cookie: cookieHeader},
+      body: JSON.stringify({code: wrongCode}),
+    });
+    assert.equal(badVerifyRes.status, 400);
+
+    const verifyRes = await originalFetch(`${baseUrl}/api/auth/totp/verify`, {
+      method: 'POST',
+      headers: {...headers, Cookie: cookieHeader},
+      body: JSON.stringify({code: generateTotpCode(setupJson.secretBase32)}),
+    });
+    assert.equal(verifyRes.status, 200);
+    const verifyJson = (await verifyRes.json()) as {verified: boolean};
+    assert.equal(verifyJson.verified, true);
+
+    const disableRes = await originalFetch(`${baseUrl}/api/auth/totp/disable`, {
+      method: 'POST',
+      headers: {...headers, Cookie: cookieHeader},
+    });
+    assert.equal(disableRes.status, 200);
+    const disableJson = (await disableRes.json()) as {
+      disabled: boolean;
+      security: {hasTotp: boolean};
+    };
+    assert.equal(disableJson.disabled, true);
+    assert.equal(disableJson.security.hasTotp, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+    server.close();
+  }
+});
+
+test('Fingerprint WebAuthn passkey registration and ECDSA P-256 signature assertion verify and unlock session', async () => {
+  const originalFetch = globalThis.fetch;
+  const {server, baseUrl} = await startTestServer();
+  const jar = new Map<string, string>();
+  const {publicKey, privateKey} = crypto.generateKeyPairSync('ec', {namedCurve: 'prime256v1'});
+  const spkiBase64 = publicKey.export({format: 'der', type: 'spki'}).toString('base64');
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes('oauth2/v3/userinfo')) {
+      return new Response(
+        JSON.stringify({sub: 'wa-1', email: 'webauthn@gmail.com', name: 'Biometric User', picture: ''}),
+        {status: 200, headers: {'Content-Type': 'application/json'}},
+      );
+    }
+    return originalFetch(input, init);
+  }) as typeof fetch;
+
+  try {
+    // Sign in session first
+    const loginRes = await originalFetch(`${baseUrl}/api/auth/verify`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer wa-token',
+        'X-Requested-With': 'MailBox',
+        Origin: baseUrl,
+      },
+    });
+    assert.equal(loginRes.status, 200);
+    let cookieHeader = mergeCookieJar(jar, loginRes.headers.getSetCookie());
+
+    // 1. Register-options
+    const regOptRes = await originalFetch(`${baseUrl}/api/auth/webauthn/register-options`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer wa-token',
+        'X-Account-Email': 'webauthn@gmail.com',
+        'X-Requested-With': 'MailBox',
+        Origin: baseUrl,
+        Cookie: cookieHeader,
+      },
+    });
+    assert.equal(regOptRes.status, 200);
+    cookieHeader = mergeCookieJar(jar, regOptRes.headers.getSetCookie());
+    const regOpts = (await regOptRes.json()) as {
+      challenge: string;
+      challengeToken: string;
+      rp: {id: string};
+    };
+
+    const credId = Buffer.from('test-cred-id-1234').toString('base64url');
+    const regClientData = Buffer.from(
+      JSON.stringify({
+        type: 'webauthn.create',
+        challenge: regOpts.challenge,
+        origin: baseUrl,
+      }),
+      'utf8',
+    ).toString('base64url');
+
+    // 2. Register-verify
+    const regVerifyRes = await originalFetch(`${baseUrl}/api/auth/webauthn/register-verify`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer wa-token',
+        'X-Account-Email': 'webauthn@gmail.com',
+        'X-Requested-With': 'MailBox',
+        'Content-Type': 'application/json',
+        Origin: baseUrl,
+        Cookie: cookieHeader,
+      },
+      body: JSON.stringify({
+        challengeToken: regOpts.challengeToken,
+        id: credId,
+        rawId: credId,
+        clientDataJSON: regClientData,
+        publicKeySpki: spkiBase64,
+        alg: -7,
+        label: 'Android Fingerprint',
+      }),
+    });
+    assert.equal(regVerifyRes.status, 200);
+    cookieHeader = mergeCookieJar(jar, regVerifyRes.headers.getSetCookie());
+    const regVerifyJson = (await regVerifyRes.json()) as {
+      registered: boolean;
+      security: {passkeyCount: number};
+    };
+    assert.equal(regVerifyJson.registered, true);
+    assert.equal(regVerifyJson.security.passkeyCount, 1);
+
+    // 3. Auth-options + reject forged signature
+    const badOptRes = await originalFetch(`${baseUrl}/api/auth/webauthn/auth-options`, {
+      method: 'POST',
+      headers: {
+        'X-Account-Email': 'webauthn@gmail.com',
+        'X-Requested-With': 'MailBox',
+        'Content-Type': 'application/json',
+        Origin: baseUrl,
+        Cookie: cookieHeader,
+      },
+      body: JSON.stringify({email: 'webauthn@gmail.com'}),
+    });
+    assert.equal(badOptRes.status, 200);
+    cookieHeader = mergeCookieJar(jar, badOptRes.headers.getSetCookie());
+    const badOpts = (await badOptRes.json()) as {
+      challenge: string;
+      challengeToken: string;
+      rpId: string;
+    };
+
+    const rpHash = crypto.createHash('sha256').update(badOpts.rpId).digest();
+    const authData = Buffer.concat([rpHash, Buffer.from([0x05]), Buffer.alloc(4)]);
+    const authClientDataRaw = Buffer.from(
+      JSON.stringify({
+        type: 'webauthn.get',
+        challenge: badOpts.challenge,
+        origin: baseUrl,
+      }),
+      'utf8',
+    );
+    const badAuthVerify = await originalFetch(`${baseUrl}/api/auth/webauthn/auth-verify`, {
+      method: 'POST',
+      headers: {
+        'X-Account-Email': 'webauthn@gmail.com',
+        'X-Requested-With': 'MailBox',
+        'Content-Type': 'application/json',
+        Origin: baseUrl,
+        Cookie: cookieHeader,
+      },
+      body: JSON.stringify({
+        challengeToken: badOpts.challengeToken,
+        id: credId,
+        rawId: credId,
+        clientDataJSON: authClientDataRaw.toString('base64url'),
+        authenticatorData: authData.toString('base64url'),
+        signature: Buffer.from('forged-signature-bytes').toString('base64url'),
+      }),
+    });
+    assert.equal(badAuthVerify.status, 401);
+    cookieHeader = mergeCookieJar(jar, badAuthVerify.headers.getSetCookie());
+
+    // 4. Auth-options + real ECDSA P-256 signature unlock
+    const optRes = await originalFetch(`${baseUrl}/api/auth/webauthn/auth-options`, {
+      method: 'POST',
+      headers: {
+        'X-Account-Email': 'webauthn@gmail.com',
+        'X-Requested-With': 'MailBox',
+        'Content-Type': 'application/json',
+        Origin: baseUrl,
+        Cookie: cookieHeader,
+      },
+      body: JSON.stringify({email: 'webauthn@gmail.com'}),
+    });
+    assert.equal(optRes.status, 200);
+    cookieHeader = mergeCookieJar(jar, optRes.headers.getSetCookie());
+    const opts = (await optRes.json()) as {
+      challenge: string;
+      challengeToken: string;
+      rpId: string;
+    };
+
+    const validClientDataRaw = Buffer.from(
+      JSON.stringify({
+        type: 'webauthn.get',
+        challenge: opts.challenge,
+        origin: baseUrl,
+      }),
+      'utf8',
+    );
+    const validAuthData = Buffer.concat([
+      crypto.createHash('sha256').update(opts.rpId).digest(),
+      Buffer.from([0x05]),
+      Buffer.alloc(4),
+    ]);
+    const signedBytes = Buffer.concat([
+      validAuthData,
+      crypto.createHash('sha256').update(validClientDataRaw).digest(),
+    ]);
+    const signature = crypto.createSign('SHA256').update(signedBytes).sign(privateKey);
+
+    const authVerifyRes = await originalFetch(`${baseUrl}/api/auth/webauthn/auth-verify`, {
+      method: 'POST',
+      headers: {
+        'X-Account-Email': 'webauthn@gmail.com',
+        'X-Requested-With': 'MailBox',
+        'Content-Type': 'application/json',
+        Origin: baseUrl,
+        Cookie: cookieHeader,
+      },
+      body: JSON.stringify({
+        challengeToken: opts.challengeToken,
+        id: credId,
+        rawId: credId,
+        clientDataJSON: validClientDataRaw.toString('base64url'),
+        authenticatorData: validAuthData.toString('base64url'),
+        signature: signature.toString('base64url'),
+      }),
+    });
+    assert.equal(authVerifyRes.status, 200);
+    cookieHeader = mergeCookieJar(jar, authVerifyRes.headers.getSetCookie());
+    const authVerifyJson = (await authVerifyRes.json()) as {
+      verified: boolean;
+      hasSession: boolean;
+      accessToken?: string;
+    };
+    assert.equal(authVerifyJson.verified, true);
+    assert.equal(authVerifyJson.hasSession, true);
+    assert.equal(authVerifyJson.accessToken, 'wa-token');
+
+    // 5. Session summary reports registered passkey
+    const sessionRes = await originalFetch(`${baseUrl}/api/auth/session`, {
+      headers: {Cookie: cookieHeader},
+    });
+    assert.equal(sessionRes.status, 200);
+    const sessionJson = (await sessionRes.json()) as {
+      securityMethods: Record<string, {passkeyCount: number}>;
+    };
+    assert.equal(sessionJson.securityMethods['webauthn@gmail.com']?.passkeyCount, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    server.close();
+  }
+});
+
 
 

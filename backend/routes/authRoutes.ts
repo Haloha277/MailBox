@@ -1,6 +1,23 @@
 import crypto from 'node:crypto';
 import {Router, type Request} from 'express';
+import QRCode from 'qrcode';
 import {MAILBOX_SCOPES} from '../../shared/constants/mail.ts';
+import {
+  getAccountSecurityRecord,
+  readAndClearTotpSetupCookie,
+  readAndClearWebAuthnChallengeCookie,
+  readSecurityMethodsCookie,
+  resolveRpId,
+  setTotpSetupCookie,
+  setWebAuthnChallengeCookie,
+  summarizeSecurityMethods,
+  verifyTotpCode,
+  verifyWebAuthnAssertion,
+  verifyWebAuthnRegistration,
+  writeSecurityMethodsCookie,
+  buildOtpAuthUri,
+  generateTotpSecretBase32,
+} from '../auth/securityMethods.ts';
 import {
   CHALLENGE_COOKIE_NAME,
   OAUTH_STATE_COOKIE_NAME,
@@ -172,12 +189,29 @@ authRouter.get('/session', async (req, res) => {
     writeSessionCookie(req, res, session);
   }
 
+  const secMap = readSecurityMethodsCookie(req);
+  const securityMethods: Record<
+    string,
+    ReturnType<typeof summarizeSecurityMethods>
+  > = {};
+  const allEmails = new Set([
+    ...Object.keys(session.accounts),
+    ...Object.keys(secMap),
+  ]);
+  for (const em of allEmails) {
+    const summary = summarizeSecurityMethods(secMap, em);
+    if (summary.hasTotp || summary.passkeyCount > 0 || session.accounts[em]) {
+      securityMethods[em] = summary;
+    }
+  }
+
   res.json({
     accounts,
     activeEmail: session.activeEmail,
     tokens,
     consentedEmails: Array.from(consented),
     offlineOAuthEnabled: oauth.enabled,
+    securityMethods,
   });
 });
 
@@ -658,6 +692,442 @@ authRouter.post('/verify-challenge', requireAccountAuth, (req: AuthenticatedRequ
   writeConsentedEmailsCookie(req, res, consented);
 
   res.json({verified: true, email});
+});
+
+// ---- Multi-Method Verification: Authenticator App (TOTP) & Fingerprint (WebAuthn Passkeys) ----
+
+const totpFailures = new Map<string, {count: number; resetAt: number}>();
+
+authRouter.get('/methods/status', requireAccountAuth, (req: AuthenticatedRequest, res) => {
+  const email = req.accountIdentity!.email.toLowerCase();
+  const secMap = readSecurityMethodsCookie(req);
+  res.json({
+    email,
+    ...summarizeSecurityMethods(secMap, email),
+  });
+});
+
+authRouter.post('/totp/setup', requireAccountAuth, async (req: AuthenticatedRequest, res) => {
+  const email = req.accountIdentity!.email.toLowerCase();
+  const secretBase32 = generateTotpSecretBase32(20);
+  const otpauthUri = buildOtpAuthUri(email, secretBase32);
+
+  try {
+    const qrDataUrl = await QRCode.toDataURL(otpauthUri, {
+      width: 220,
+      margin: 1,
+      color: {dark: '#111827', light: '#FFFFFF'},
+    });
+    const setupToken = setTotpSetupCookie(req, res, {
+      email,
+      secretBase32,
+      createdAt: Date.now(),
+    });
+    res.json({
+      email,
+      secretBase32,
+      otpauthUri,
+      qrDataUrl,
+      setupToken,
+    });
+  } catch {
+    res.status(500).json({
+      error: 'Unable to generate Authenticator QR code.',
+      code: 'TOTP_SETUP_FAILED',
+    });
+  }
+});
+
+authRouter.post('/totp/enable', requireAccountAuth, (req: AuthenticatedRequest, res) => {
+  const email = req.accountIdentity!.email.toLowerCase();
+  const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+  const setupToken = typeof req.body?.setupToken === 'string' ? req.body.setupToken.trim() : '';
+
+  if (!/^\d{6}$/.test(code)) {
+    res.status(400).json({
+      error: 'Enter the 6-digit code shown in your Authenticator app.',
+      code: 'INVALID_TOTP_FORMAT',
+    });
+    return;
+  }
+
+  const pending = readAndClearTotpSetupCookie(req, res, setupToken);
+  if (!pending || pending.email !== email) {
+    res.status(400).json({
+      error: 'Authenticator setup session expired. Click Generate QR / Key again.',
+      code: 'TOTP_SETUP_EXPIRED',
+    });
+    return;
+  }
+
+  if (!verifyTotpCode(pending.secretBase32, code, 1)) {
+    // Re-issue setup cookie so user can retry without scanning again
+    const retrySetupToken = setTotpSetupCookie(req, res, pending);
+    res.status(400).json({
+      error: 'Code did not match. Check your device clock and enter the current 6-digit code.',
+      code: 'TOTP_MISMATCH',
+      setupToken: retrySetupToken,
+    });
+    return;
+  }
+
+  const secMap = readSecurityMethodsCookie(req);
+  const rec = getAccountSecurityRecord(secMap, email);
+  rec.totpSecretBase32 = pending.secretBase32;
+  rec.totpEnabledAt = Date.now();
+  secMap[email] = rec;
+  writeSecurityMethodsCookie(req, res, secMap);
+
+  const session = readSessionCookie(req);
+  if (session.accounts[email]) {
+    session.accounts[email].consentVerified = true;
+    writeSessionCookie(req, res, session);
+  }
+  const consented = readConsentedEmailsCookie(req);
+  consented.add(email);
+  writeConsentedEmailsCookie(req, res, consented);
+
+  res.json({
+    enabled: true,
+    verified: true,
+    email,
+    security: summarizeSecurityMethods(secMap, email),
+  });
+});
+
+authRouter.post('/totp/verify', requireAccountAuth, (req: AuthenticatedRequest, res) => {
+  const email = req.accountIdentity!.email.toLowerCase();
+  const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+
+  if (!/^\d{6}$/.test(code)) {
+    res.status(400).json({
+      error: 'Enter the 6-digit code from your Authenticator app.',
+      code: 'INVALID_TOTP_FORMAT',
+    });
+    return;
+  }
+
+  const now = Date.now();
+  const failBucket = totpFailures.get(email);
+  if (failBucket && failBucket.resetAt > now && failBucket.count >= 5) {
+    res.status(429).json({
+      error: 'Too many failed Authenticator attempts. Wait a few minutes or use another method.',
+      code: 'TOO_MANY_ATTEMPTS',
+    });
+    return;
+  }
+
+  const secMap = readSecurityMethodsCookie(req);
+  const rec = getAccountSecurityRecord(secMap, email);
+  if (!rec.totpSecretBase32) {
+    res.status(404).json({
+      error: 'Authenticator app is not configured on this browser for this account yet.',
+      code: 'TOTP_NOT_CONFIGURED',
+    });
+    return;
+  }
+
+  if (!verifyTotpCode(rec.totpSecretBase32, code, 1)) {
+    const nextCount = failBucket && failBucket.resetAt > now ? failBucket.count + 1 : 1;
+    totpFailures.set(email, {count: nextCount, resetAt: now + 5 * 60 * 1000});
+    res.status(400).json({
+      error: 'Incorrect Authenticator code. Enter the latest 6-digit code.',
+      code: 'TOTP_MISMATCH',
+    });
+    return;
+  }
+
+  totpFailures.delete(email);
+
+  const session = readSessionCookie(req);
+  if (session.accounts[email]) {
+    session.accounts[email].consentVerified = true;
+    writeSessionCookie(req, res, session);
+  }
+  const consented = readConsentedEmailsCookie(req);
+  consented.add(email);
+  writeConsentedEmailsCookie(req, res, consented);
+
+  res.json({verified: true, email});
+});
+
+authRouter.post('/totp/disable', requireAccountAuth, (req: AuthenticatedRequest, res) => {
+  const email = req.accountIdentity!.email.toLowerCase();
+  const secMap = readSecurityMethodsCookie(req);
+  const rec = getAccountSecurityRecord(secMap, email);
+  delete rec.totpSecretBase32;
+  delete rec.totpEnabledAt;
+  secMap[email] = rec;
+  writeSecurityMethodsCookie(req, res, secMap);
+  res.json({disabled: true, email, security: summarizeSecurityMethods(secMap, email)});
+});
+
+authRouter.post('/webauthn/register-options', requireAccountAuth, (req: AuthenticatedRequest, res) => {
+  const identity = req.accountIdentity!;
+  const email = identity.email.toLowerCase();
+  const challenge = crypto.randomBytes(32).toString('base64url');
+  const rpId = resolveRpId(req);
+  const secMap = readSecurityMethodsCookie(req);
+  const rec = getAccountSecurityRecord(secMap, email);
+
+  const challengeToken = setWebAuthnChallengeCookie(req, res, {
+    challenge,
+    email,
+    type: 'register',
+    createdAt: Date.now(),
+  });
+
+  res.json({
+    challenge,
+    challengeToken,
+    rp: {name: 'MailBox', id: rpId},
+    user: {
+      id: Buffer.from(email, 'utf8').toString('base64url'),
+      name: email,
+      displayName: identity.name || email,
+    },
+    pubKeyCredParams: [
+      {type: 'public-key', alg: -7},
+      {type: 'public-key', alg: -257},
+    ],
+    authenticatorSelection: {
+      authenticatorAttachment: 'platform',
+      userVerification: 'required',
+      residentKey: 'preferred',
+    },
+    excludeCredentials: rec.passkeys.map((p) => ({type: 'public-key', id: p.credentialId})),
+    timeout: 60000,
+    attestation: 'none',
+  });
+});
+
+authRouter.post('/webauthn/register-verify', requireAccountAuth, (req: AuthenticatedRequest, res) => {
+  const email = req.accountIdentity!.email.toLowerCase();
+  const challengeToken =
+    typeof req.body?.challengeToken === 'string' ? req.body.challengeToken : undefined;
+  const challengeRecord = readAndClearWebAuthnChallengeCookie(req, res, challengeToken);
+
+  if (!challengeRecord || challengeRecord.type !== 'register' || challengeRecord.email !== email) {
+    res.status(400).json({
+      error: 'Fingerprint registration challenge expired. Please try again.',
+      code: 'WEBAUTHN_CHALLENGE_EXPIRED',
+    });
+    return;
+  }
+
+  try {
+    const credentialIdB64Url = String(req.body?.id || req.body?.rawId || '');
+    const clientDataJSONB64Url = String(req.body?.clientDataJSON || '');
+    const attestationObjectB64Url =
+      typeof req.body?.attestationObject === 'string' ? req.body.attestationObject : undefined;
+    const publicKeySpkiB64 =
+      typeof req.body?.publicKeySpki === 'string' ? req.body.publicKeySpki : undefined;
+    const alg = typeof req.body?.alg === 'number' ? req.body.alg : -7;
+    const label =
+      typeof req.body?.label === 'string' && req.body.label.trim()
+        ? req.body.label.trim().slice(0, 60)
+        : 'Device Biometric / Fingerprint';
+
+    const verifiedCred = verifyWebAuthnRegistration({
+      expectedChallenge: challengeRecord.challenge,
+      rpId: resolveRpId(req),
+      clientDataJSONB64Url,
+      attestationObjectB64Url,
+      publicKeySpkiB64,
+      alg,
+      credentialIdB64Url,
+    });
+
+    const secMap = readSecurityMethodsCookie(req);
+    const rec = getAccountSecurityRecord(secMap, email);
+    const filtered = rec.passkeys.filter((p) => p.credentialId !== verifiedCred.credentialId);
+    filtered.unshift({
+      credentialId: verifiedCred.credentialId,
+      publicKeySpkiBase64: verifiedCred.publicKeySpkiBase64,
+      alg: verifiedCred.alg,
+      label,
+      createdAt: Date.now(),
+    });
+    rec.passkeys = filtered.slice(0, 5);
+    secMap[email] = rec;
+    writeSecurityMethodsCookie(req, res, secMap);
+
+    const session = readSessionCookie(req);
+    if (session.accounts[email]) {
+      session.accounts[email].consentVerified = true;
+      writeSessionCookie(req, res, session);
+    }
+    const consented = readConsentedEmailsCookie(req);
+    consented.add(email);
+    writeConsentedEmailsCookie(req, res, consented);
+
+    res.json({
+      registered: true,
+      verified: true,
+      email,
+      security: summarizeSecurityMethods(secMap, email),
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Unable to register fingerprint passkey.',
+      code: 'WEBAUTHN_REGISTER_FAILED',
+    });
+  }
+});
+
+authRouter.post('/webauthn/auth-options', (req, res) => {
+  const session = readSessionCookie(req);
+  const rawEmail =
+    (typeof req.body?.email === 'string' ? req.body.email : '') ||
+    (typeof req.headers['x-account-email'] === 'string' ? req.headers['x-account-email'] : '') ||
+    session.activeEmail ||
+    '';
+  const email = rawEmail.trim().toLowerCase();
+
+  if (!email) {
+    res.status(400).json({
+      error: 'Select or sign in with an account email first.',
+      code: 'MISSING_ACCOUNT_EMAIL',
+    });
+    return;
+  }
+
+  const secMap = readSecurityMethodsCookie(req);
+  const rec = getAccountSecurityRecord(secMap, email);
+  if (rec.passkeys.length === 0) {
+    res.status(404).json({
+      error: 'No Fingerprint / Passkey registered on this browser for this account yet.',
+      code: 'NO_PASSKEY',
+    });
+    return;
+  }
+
+  const challenge = crypto.randomBytes(32).toString('base64url');
+  const challengeToken = setWebAuthnChallengeCookie(req, res, {
+    challenge,
+    email,
+    type: 'auth',
+    createdAt: Date.now(),
+  });
+
+  res.json({
+    email,
+    challenge,
+    challengeToken,
+    rpId: resolveRpId(req),
+    allowCredentials: rec.passkeys.map((p) => ({
+      type: 'public-key',
+      id: p.credentialId,
+    })),
+    userVerification: 'required',
+    timeout: 60000,
+  });
+});
+
+authRouter.post('/webauthn/auth-verify', async (req, res) => {
+  const challengeToken =
+    typeof req.body?.challengeToken === 'string' ? req.body.challengeToken : undefined;
+  const challengeRecord = readAndClearWebAuthnChallengeCookie(req, res, challengeToken);
+
+  if (!challengeRecord || challengeRecord.type !== 'auth') {
+    res.status(400).json({
+      error: 'Fingerprint verification challenge expired. Please try again.',
+      code: 'WEBAUTHN_CHALLENGE_EXPIRED',
+    });
+    return;
+  }
+
+  const email = challengeRecord.email;
+  const credentialId = String(req.body?.id || req.body?.rawId || '');
+  const secMap = readSecurityMethodsCookie(req);
+  const rec = getAccountSecurityRecord(secMap, email);
+  const storedKey = rec.passkeys.find((p) => p.credentialId === credentialId);
+
+  if (!storedKey) {
+    res.status(401).json({
+      error: 'Fingerprint credential not recognized for this account.',
+      code: 'PASSKEY_NOT_FOUND',
+    });
+    return;
+  }
+
+  try {
+    verifyWebAuthnAssertion({
+      expectedChallenge: challengeRecord.challenge,
+      rpId: resolveRpId(req),
+      publicKeySpkiBase64: storedKey.publicKeySpkiBase64,
+      clientDataJSONB64Url: String(req.body?.clientDataJSON || ''),
+      authenticatorDataB64Url: String(req.body?.authenticatorData || ''),
+      signatureB64Url: String(req.body?.signature || ''),
+    });
+
+    const consented = readConsentedEmailsCookie(req);
+    consented.add(email);
+    writeConsentedEmailsCookie(req, res, consented);
+
+    const session = readSessionCookie(req);
+    const storedAccount = session.accounts[email];
+    const oauth = resolveOAuthConfig(req);
+    let accessToken: string | null = storedAccount?.accessToken || null;
+
+    if (storedAccount) {
+      storedAccount.consentVerified = true;
+      if (
+        storedAccount.refreshToken &&
+        (!accessToken || storedAccount.expiresAt <= Date.now()) &&
+        oauth.clientId &&
+        oauth.clientSecret
+      ) {
+        const refreshed = await refreshGoogleAccessToken(
+          storedAccount.refreshToken,
+          oauth.clientId,
+          oauth.clientSecret,
+        );
+        if (refreshed) {
+          storedAccount.accessToken = refreshed.accessToken;
+          storedAccount.expiresAt = refreshed.expiresAt;
+          accessToken = refreshed.accessToken;
+        } else {
+          accessToken = null;
+        }
+      }
+      session.activeEmail = email;
+      writeSessionCookie(req, res, session);
+    }
+
+    res.json({
+      verified: true,
+      email,
+      hasSession: Boolean(storedAccount && accessToken),
+      accessToken: accessToken || undefined,
+      account: storedAccount
+        ? {
+            id: storedAccount.id,
+            email: storedAccount.email,
+            name: storedAccount.name,
+            avatarUrl: storedAccount.avatarUrl,
+            connectedAt: storedAccount.connectedAt,
+            needsReauth: !accessToken,
+          }
+        : undefined,
+    });
+  } catch (err) {
+    res.status(401).json({
+      error: err instanceof Error ? err.message : 'Fingerprint verification failed.',
+      code: 'WEBAUTHN_VERIFY_FAILED',
+    });
+  }
+});
+
+authRouter.post('/webauthn/remove', requireAccountAuth, (req: AuthenticatedRequest, res) => {
+  const email = req.accountIdentity!.email.toLowerCase();
+  const credentialId = typeof req.body?.credentialId === 'string' ? req.body.credentialId : '';
+  const secMap = readSecurityMethodsCookie(req);
+  const rec = getAccountSecurityRecord(secMap, email);
+  rec.passkeys = rec.passkeys.filter((p) => p.credentialId !== credentialId);
+  secMap[email] = rec;
+  writeSecurityMethodsCookie(req, res, secMap);
+  res.json({removed: true, email, security: summarizeSecurityMethods(secMap, email)});
 });
 
 authRouter.post('/revoke', async (req, res) => {

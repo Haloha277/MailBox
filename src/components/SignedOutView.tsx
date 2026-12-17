@@ -4,6 +4,7 @@ import {
   Check,
   Copy,
   ExternalLink,
+  Fingerprint,
   Globe,
   KeyRound,
   Layers,
@@ -21,12 +22,14 @@ import {PWAInstallButton} from './PWAInstallButton.tsx';
 export const SignedOutView: React.FC = () => {
   const {
     accounts,
+    securityMethods,
     isAuthenticating,
     offlineOAuthEnabled,
     authError,
     clearAuthError,
     connectAccount,
     connectViaBrowserRedirect,
+    unlockWithFingerprint,
     signOutAccount,
   } = useAccounts();
 
@@ -182,11 +185,23 @@ export const SignedOutView: React.FC = () => {
                             </div>
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
+                            {Boolean(securityMethods[acc.email]?.passkeyCount) && (
+                              <button
+                                type="button"
+                                disabled={isAuthenticating}
+                                onClick={() => unlockWithFingerprint(acc.email)}
+                                title="Unlock with Fingerprint / Biometric"
+                                className="inline-flex items-center gap-1.5 rounded-full bg-[#0B57D0] dark:bg-[#A8C7FA] px-3.5 py-1.5 text-xs font-semibold text-white dark:text-[#062E6F] hover:opacity-90 disabled:opacity-50"
+                              >
+                                <Fingerprint className="h-3.5 w-3.5" />
+                                <span>Fingerprint</span>
+                              </button>
+                            )}
                             <button
                               type="button"
                               disabled={isAuthenticating}
                               onClick={() => connectAccount(acc.email)}
-                              className="inline-flex items-center gap-1.5 rounded-full bg-[#0B57D0] dark:bg-[#394457] px-3.5 py-1.5 text-xs font-medium text-white dark:text-[#C2E7FF] hover:opacity-90 disabled:opacity-50"
+                              className="inline-flex items-center gap-1.5 rounded-full bg-[#EDF2FA] dark:bg-[#394457] px-3.5 py-1.5 text-xs font-medium text-[#0B57D0] dark:text-[#C2E7FF] hover:opacity-90 disabled:opacity-50"
                             >
                               <RefreshCw className="h-3.5 w-3.5" />
                               <span>Reconnect</span>
@@ -337,10 +352,10 @@ export const SignedOutView: React.FC = () => {
                     <KeyRound className="h-4.5 w-4.5" />
                   </div>
                   <div>
-                    <p className="text-sm font-medium">2. 6-Digit Gmail Consent Code</p>
+                    <p className="text-sm font-medium">2. Fingerprint, Authenticator, or Gmail Code</p>
                     <p className="mt-0.5 text-xs leading-relaxed text-[#444746] dark:text-[#9AA0A6]">
-                      MailBox sends a one-time confirmation code to your official Gmail inbox. Paste
-                      it to confirm you agree to share Gmail access.
+                      Verify ownership your way: scan your Fingerprint / Passkey, enter a 6-digit
+                      Authenticator app code, or paste a one-time Gmail confirmation code.
                     </p>
                   </div>
                 </div>

@@ -14,6 +14,10 @@ import {
   syncServerSwitchAccount,
 } from '../services/firebaseAuth.ts';
 import {API_CREDENTIALS, apiUrl} from '../utils/apiUrl.ts';
+import {
+  authenticateFingerprintPasskey,
+  type SecurityMethodSummary,
+} from '../services/securityMethodsApi.ts';
 
 const KNOWN_ACCOUNTS_STORAGE_KEY = 'mailbox_known_accounts_v1';
 const ACTIVE_ACCOUNT_STORAGE_KEY = 'mailbox_active_account_v1';
@@ -27,9 +31,12 @@ interface AccountsContextValue {
   isAuthenticating: boolean;
   offlineOAuthEnabled: boolean;
   authError: string | null;
+  securityMethods: Record<string, SecurityMethodSummary>;
   clearAuthError: () => void;
   connectAccount: (loginHint?: string) => Promise<AccountProfile | null>;
   connectViaBrowserRedirect: (loginHint?: string) => Promise<void>;
+  unlockWithFingerprint: (email: string) => Promise<boolean>;
+  updateSecurityMethodsForAccount: (email: string, summary: SecurityMethodSummary) => void;
   completeConsentChallenge: (email: string) => void;
   switchAccount: (email: string) => void;
   signOutAccount: (email: string) => void;
@@ -89,6 +96,9 @@ export const AccountsProvider: React.FC<{children: React.ReactNode}> = ({childre
   const [isAuthenticating, setIsAuthenticating] = useState(false);
   const [offlineOAuthEnabled, setOfflineOAuthEnabled] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [securityMethods, setSecurityMethods] = useState<
+    Record<string, SecurityMethodSummary>
+  >({});
 
   const registerConnectedResult = useCallback(
     (result: {
@@ -159,6 +169,9 @@ export const AccountsProvider: React.FC<{children: React.ReactNode}> = ({childre
 
         if (serverSession) {
           setOfflineOAuthEnabled(Boolean(serverSession.offlineOAuthEnabled));
+          if (serverSession.securityMethods) {
+            setSecurityMethods(serverSession.securityMethods);
+          }
 
           for (const consentedEmail of serverSession.consentedEmails || []) {
             verifiedConsentSet.add(consentedEmail.toLowerCase());
@@ -300,6 +313,52 @@ export const AccountsProvider: React.FC<{children: React.ReactNode}> = ({childre
     setConsentTick((v) => v + 1);
   }, []);
 
+  const updateSecurityMethodsForAccount = useCallback(
+    (email: string, summary: SecurityMethodSummary) => {
+      setSecurityMethods((prev) => ({
+        ...prev,
+        [email.toLowerCase()]: summary,
+      }));
+    },
+    [],
+  );
+
+  const unlockWithFingerprint = useCallback(
+    async (email: string): Promise<boolean> => {
+      const normalized = email.toLowerCase();
+      setIsAuthenticating(true);
+      setAuthError(null);
+      try {
+        const res = await authenticateFingerprintPasskey(normalized);
+        verifiedConsentSet.add(res.email);
+        setConsentTick((v) => v + 1);
+
+        if (res.hasSession && res.accessToken && res.account) {
+          setInMemoryToken(res.email, res.accessToken);
+          registerConnectedResult({
+            uid: res.account.id,
+            email: res.account.email,
+            name: res.account.name,
+            avatarUrl: res.account.avatarUrl,
+            consentVerified: true,
+          });
+          return true;
+        }
+
+        // Fingerprint passed, now re-acquire Google access token seamlessly (skipping Gmail code)
+        const signedIn = await signInWithGoogleAccount(res.email);
+        registerConnectedResult({...signedIn, consentVerified: true});
+        return true;
+      } catch (err) {
+        setAuthError(err instanceof Error ? err.message : 'Fingerprint sign-in failed.');
+        return false;
+      } finally {
+        setIsAuthenticating(false);
+      }
+    },
+    [registerConnectedResult],
+  );
+
   const switchAccount = useCallback((email: string) => {
     const normalized = email.toLowerCase();
     setAuthError(null);
@@ -406,9 +465,12 @@ export const AccountsProvider: React.FC<{children: React.ReactNode}> = ({childre
         isAuthenticating,
         offlineOAuthEnabled,
         authError,
+        securityMethods,
         clearAuthError: () => setAuthError(null),
         connectAccount,
         connectViaBrowserRedirect,
+        unlockWithFingerprint,
+        updateSecurityMethodsForAccount,
         completeConsentChallenge,
         switchAccount,
         signOutAccount,

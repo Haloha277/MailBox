@@ -120,13 +120,13 @@ export const SearchBarHeader: React.FC<SearchBarHeaderProps> = ({
       </form>
 
       {showFilters && (
-        <div className="mt-2 flex flex-wrap items-center gap-1.5 px-2">
+        <div className="mailbox-dropdown-panel absolute left-3 right-3 top-full z-40 mt-1 rounded-2xl bg-white/95 dark:bg-[#22242B]/95 backdrop-blur-xl border border-black/10 dark:border-white/12 p-2 shadow-xl shadow-black/15 dark:shadow-black/50 flex flex-wrap items-center gap-1.5">
           {QUICK_OPERATORS.map((item) => (
             <button
               key={item.op}
               type="button"
               onClick={() => appendOperator(item.op)}
-              className="rounded-full bg-[#EDF2FA] dark:bg-[#25262B] border border-black/8 dark:border-white/10 px-3 py-1 text-xs font-medium text-[#1F1F1F] dark:text-[#E8EAED] hover:bg-[#C2E7FF]/40 dark:hover:bg-[#394457]"
+              className="rounded-xl bg-[#EDF2FA] dark:bg-[#28292E] border border-black/8 dark:border-white/10 px-3 py-1.5 text-xs font-medium text-[#1F1F1F] dark:text-[#E8EAED] hover:bg-[#C2E7FF]/45 dark:hover:bg-[#394457] transition-colors"
             >
               {item.label} <span className="font-mono opacity-65">({item.op})</span>
             </button>
