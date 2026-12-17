@@ -14,6 +14,7 @@ export const ConsentVerificationModal: React.FC = () => {
 
   const [agreed, setAgreed] = useState(false);
   const [codeSent, setCodeSent] = useState(false);
+  const [challengeToken, setChallengeToken] = useState<string | null>(null);
   const [codeInput, setCodeInput] = useState('');
   const [sending, setSending] = useState(false);
   const [verifying, setVerifying] = useState(false);
@@ -34,6 +35,7 @@ export const ConsentVerificationModal: React.FC = () => {
     try {
       const res = await fetch('/api/auth/challenge', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
           Authorization: `Bearer ${token}`,
           'X-Account-Email': activeAccount.email,
@@ -41,7 +43,11 @@ export const ConsentVerificationModal: React.FC = () => {
           'Content-Type': 'application/json',
         },
       });
-      const data = (await res.json().catch(() => ({}))) as {error?: string; expiresInSec?: number};
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        expiresInSec?: number;
+        challengeToken?: string;
+      };
       if (res.status === 401) {
         markAccountNeedsReauth(activeAccount.email);
         return;
@@ -49,6 +55,7 @@ export const ConsentVerificationModal: React.FC = () => {
       if (!res.ok) {
         throw new Error(data.error || 'Failed to send verification code to your Gmail.');
       }
+      setChallengeToken(data.challengeToken || null);
       setCodeSent(true);
       setInfo(
         `A 6-digit confirmation code was sent to ${activeAccount.email}. Check your official Gmail app or inbox and paste it below.`,
@@ -79,15 +86,23 @@ export const ConsentVerificationModal: React.FC = () => {
     try {
       const res = await fetch('/api/auth/verify-challenge', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
           Authorization: `Bearer ${token}`,
           'X-Account-Email': activeAccount.email,
           'X-Requested-With': 'MailBox',
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({code: cleaned}),
+        body: JSON.stringify({code: cleaned, challengeToken}),
       });
-      const data = (await res.json().catch(() => ({}))) as {error?: string; verified?: boolean};
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        verified?: boolean;
+        challengeToken?: string;
+      };
+      if (data.challengeToken) {
+        setChallengeToken(data.challengeToken);
+      }
       if (res.status === 401) {
         markAccountNeedsReauth(activeAccount.email);
         return;

@@ -22,6 +22,7 @@ export const SignedOutView: React.FC = () => {
   const {
     accounts,
     isAuthenticating,
+    offlineOAuthEnabled,
     authError,
     clearAuthError,
     connectAccount,
@@ -262,7 +263,11 @@ export const SignedOutView: React.FC = () => {
                       className="flex items-center justify-center gap-2 rounded-full border border-black/12 dark:border-white/15 px-4 py-2.5 text-xs font-medium text-[#1F1F1F] dark:text-[#E8EAED] hover:bg-black/4 dark:hover:bg-white/6 transition-colors disabled:opacity-45"
                     >
                       <Globe className="h-4 w-4 shrink-0 text-[#0B57D0] dark:text-[#A8C7FA]" />
-                      <span className="whitespace-nowrap">Browser redirect flow</span>
+                      <span className="whitespace-nowrap">
+                        {offlineOAuthEnabled
+                          ? 'Browser sign-in (Keep logged in)'
+                          : 'Browser redirect flow'}
+                      </span>
                     </button>
 
                     <button

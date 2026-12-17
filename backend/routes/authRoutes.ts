@@ -1,5 +1,20 @@
 import crypto from 'node:crypto';
-import {Router} from 'express';
+import {Router, type Request} from 'express';
+import {MAILBOX_SCOPES} from '../../shared/constants/mail.ts';
+import {
+  CHALLENGE_COOKIE_NAME,
+  OAUTH_STATE_COOKIE_NAME,
+  clearSecureCookie,
+  decryptJsonPayload,
+  encryptJsonPayload,
+  parseCookies,
+  readConsentedEmailsCookie,
+  readSessionCookie,
+  refreshGoogleAccessToken,
+  setSecureCookie,
+  writeConsentedEmailsCookie,
+  writeSessionCookie,
+} from '../auth/sessionCookie.ts';
 import {
   extractBearerToken,
   requireAccountAuth,
@@ -11,12 +26,16 @@ import {buildRawMimeMessage} from '../gmail/mime.ts';
 
 export const authRouter = Router();
 
-const CHALLENGE_SECRET =
-  process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16
-    ? process.env.SESSION_SECRET
-    : crypto.randomBytes(32).toString('hex');
+const EPHEMERAL_CHALLENGE_SECRET = crypto.randomBytes(32).toString('hex');
+
+function getChallengeSecret(): string {
+  const configured =
+    process.env.SESSION_SECRET?.trim() || process.env.TOKEN_ENCRYPTION_KEY?.trim() || '';
+  return configured.length >= 16 ? configured : EPHEMERAL_CHALLENGE_SECRET;
+}
 
 interface ChallengeRecord {
+  email: string;
   codeHash: string;
   expiresAt: number;
   attempts: number;
@@ -30,10 +49,136 @@ const MAX_VERIFY_ATTEMPTS = 5;
 
 function hashChallengeCode(email: string, code: string): string {
   return crypto
-    .createHmac('sha256', CHALLENGE_SECRET)
+    .createHmac('sha256', getChallengeSecret())
     .update(`${email.toLowerCase()}:${code}`)
     .digest('hex');
 }
+
+function resolveOAuthConfig(req: Request) {
+  const clientId = process.env.GOOGLE_CLIENT_ID?.trim() || '';
+  const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() || '';
+  const configuredRedirect = process.env.GOOGLE_REDIRECT_URI?.trim() || '';
+
+  const proto =
+    (typeof req.headers['x-forwarded-proto'] === 'string'
+      ? req.headers['x-forwarded-proto'].split(',')[0].trim()
+      : req.protocol) || 'https';
+  const host =
+    (typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0].trim()
+      : req.headers.host) || '';
+  const derivedRedirect = host ? `${proto}://${host}/api/auth/callback` : '';
+  const redirectUri = configuredRedirect || derivedRedirect;
+
+  return {
+    clientId,
+    clientSecret,
+    redirectUri,
+    enabled: Boolean(clientId && clientSecret && redirectUri),
+  };
+}
+
+authRouter.get('/session', async (req, res) => {
+  const session = readSessionCookie(req);
+  const consented = readConsentedEmailsCookie(req);
+  const oauth = resolveOAuthConfig(req);
+  const now = Date.now();
+  let sessionMutated = false;
+
+  const accounts: Array<{
+    id: string;
+    email: string;
+    name: string;
+    avatarUrl: string;
+    connectedAt: number;
+    needsReauth: boolean;
+  }> = [];
+  const tokens: Record<string, string> = {};
+
+  for (const stored of Object.values(session.accounts)) {
+    const email = stored.email.toLowerCase();
+    let validToken: string | null = stored.accessToken || null;
+    let needsReauth = false;
+
+    if (
+      stored.refreshToken &&
+      (!validToken || stored.expiresAt <= now) &&
+      oauth.clientId &&
+      oauth.clientSecret
+    ) {
+      const refreshed = await refreshGoogleAccessToken(
+        stored.refreshToken,
+        oauth.clientId,
+        oauth.clientSecret,
+      );
+      if (refreshed) {
+        stored.accessToken = refreshed.accessToken;
+        stored.expiresAt = refreshed.expiresAt;
+        validToken = refreshed.accessToken;
+        sessionMutated = true;
+      } else {
+        needsReauth = true;
+        validToken = null;
+      }
+    } else if (validToken) {
+      try {
+        await resolveGoogleIdentity(validToken);
+      } catch (err) {
+        const status = (err as {statusCode?: number}).statusCode;
+        if (status === 401 && stored.refreshToken && oauth.clientId && oauth.clientSecret) {
+          const refreshed = await refreshGoogleAccessToken(
+            stored.refreshToken,
+            oauth.clientId,
+            oauth.clientSecret,
+          );
+          if (refreshed) {
+            stored.accessToken = refreshed.accessToken;
+            stored.expiresAt = refreshed.expiresAt;
+            validToken = refreshed.accessToken;
+            sessionMutated = true;
+          } else {
+            needsReauth = true;
+            validToken = null;
+          }
+        } else if (status === 401) {
+          needsReauth = true;
+          validToken = null;
+        }
+      }
+    } else {
+      needsReauth = true;
+    }
+
+    if (stored.consentVerified) {
+      consented.add(email);
+    }
+
+    accounts.push({
+      id: stored.id,
+      email,
+      name: stored.name,
+      avatarUrl: stored.avatarUrl,
+      connectedAt: stored.connectedAt,
+      needsReauth,
+    });
+
+    if (validToken && !needsReauth) {
+      tokens[email] = validToken;
+    }
+  }
+
+  if (sessionMutated) {
+    writeSessionCookie(req, res, session);
+  }
+
+  res.json({
+    accounts,
+    activeEmail: session.activeEmail,
+    tokens,
+    consentedEmails: Array.from(consented),
+    offlineOAuthEnabled: oauth.enabled,
+  });
+});
 
 authRouter.post('/verify', async (req, res) => {
   const token = extractBearerToken(req);
@@ -47,11 +192,32 @@ authRouter.post('/verify', async (req, res) => {
 
   try {
     const identity = await resolveGoogleIdentity(token);
+    const email = identity.email.toLowerCase();
+    const session = readSessionCookie(req);
+    const consented = readConsentedEmailsCookie(req);
+    const existing = session.accounts[email];
+    const isConsented = Boolean(existing?.consentVerified || consented.has(email));
+
+    session.accounts[email] = {
+      id: identity.sub,
+      email,
+      name: identity.name,
+      avatarUrl: identity.avatarUrl,
+      accessToken: token,
+      refreshToken: existing?.refreshToken,
+      expiresAt: Date.now() + 50 * 60 * 1000,
+      connectedAt: existing?.connectedAt || Date.now(),
+      consentVerified: isConsented,
+    };
+    session.activeEmail = email;
+    writeSessionCookie(req, res, session);
+
     res.json({
       verified: true,
+      consentVerified: isConsented,
       account: {
         id: identity.sub,
-        email: identity.email,
+        email,
         name: identity.name,
         avatarUrl: identity.avatarUrl,
       },
@@ -62,6 +228,218 @@ authRouter.post('/verify', async (req, res) => {
       error: err.message || 'Unable to verify Google account.',
       code: err.code || 'VERIFY_FAILED',
     });
+  }
+});
+
+authRouter.post('/refresh', async (req, res) => {
+  const expectedEmail =
+    typeof req.headers['x-account-email'] === 'string'
+      ? req.headers['x-account-email'].trim().toLowerCase()
+      : '';
+
+  if (!expectedEmail) {
+    res.status(400).json({error: 'Missing X-Account-Email header.', code: 'MISSING_ACCOUNT_HEADER'});
+    return;
+  }
+
+  const session = readSessionCookie(req);
+  const stored = session.accounts[expectedEmail];
+  const oauth = resolveOAuthConfig(req);
+
+  if (!stored?.refreshToken || !oauth.clientId || !oauth.clientSecret) {
+    res.status(401).json({
+      error: 'Session expired. Please reconnect your Google account.',
+      code: 'REFRESH_UNAVAILABLE',
+    });
+    return;
+  }
+
+  const refreshed = await refreshGoogleAccessToken(
+    stored.refreshToken,
+    oauth.clientId,
+    oauth.clientSecret,
+  );
+
+  if (!refreshed) {
+    res.status(401).json({
+      error: 'Google authorization expired or was revoked. Please sign in again.',
+      code: 'REFRESH_FAILED',
+    });
+    return;
+  }
+
+  stored.accessToken = refreshed.accessToken;
+  stored.expiresAt = refreshed.expiresAt;
+  writeSessionCookie(req, res, session);
+
+  res.json({
+    refreshed: true,
+    email: expectedEmail,
+    accessToken: refreshed.accessToken,
+  });
+});
+
+authRouter.post('/switch', (req, res) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const session = readSessionCookie(req);
+  if (email && session.accounts[email]) {
+    session.activeEmail = email;
+    writeSessionCookie(req, res, session);
+  }
+  res.json({ok: true, activeEmail: session.activeEmail});
+});
+
+authRouter.post('/signout', (req, res) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const all = Boolean(req.body?.all);
+
+  if (all || !email) {
+    clearSecureCookie(req, res, 'mailbox_session');
+    res.json({ok: true});
+    return;
+  }
+
+  const session = readSessionCookie(req);
+  delete session.accounts[email];
+  if (session.activeEmail === email) {
+    const remaining = Object.keys(session.accounts);
+    session.activeEmail = remaining[0] || null;
+  }
+  writeSessionCookie(req, res, session);
+  res.json({ok: true});
+});
+
+authRouter.get('/google/start', (req, res) => {
+  const oauth = resolveOAuthConfig(req);
+  if (!oauth.enabled) {
+    res.redirect('/?auth_error=' + encodeURIComponent('Server OAuth is not configured yet.'));
+    return;
+  }
+
+  const state = crypto.randomBytes(24).toString('base64url');
+  const loginHint =
+    typeof req.query.login_hint === 'string' ? req.query.login_hint.trim() : '';
+
+  setSecureCookie(
+    req,
+    res,
+    OAUTH_STATE_COOKIE_NAME,
+    encryptJsonPayload({state, createdAt: Date.now()}),
+    600,
+  );
+
+  const params = new URLSearchParams({
+    client_id: oauth.clientId,
+    redirect_uri: oauth.redirectUri,
+    response_type: 'code',
+    scope: MAILBOX_SCOPES.join(' '),
+    access_type: 'offline',
+    include_granted_scopes: 'true',
+    prompt: 'select_account consent',
+    state,
+  });
+  if (loginHint) {
+    params.set('login_hint', loginHint);
+  }
+
+  res.redirect(`https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`);
+});
+
+authRouter.get('/callback', async (req, res) => {
+  const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
+  if (oauthError) {
+    clearSecureCookie(req, res, OAUTH_STATE_COOKIE_NAME);
+    res.redirect('/?auth_error=' + encodeURIComponent(`Google sign-in canceled or denied (${oauthError}).`));
+    return;
+  }
+
+  const code = typeof req.query.code === 'string' ? req.query.code : '';
+  const state = typeof req.query.state === 'string' ? req.query.state : '';
+  const cookies = parseCookies(req);
+  const storedStatePayload = cookies[OAUTH_STATE_COOKIE_NAME]
+    ? decryptJsonPayload<{state: string; createdAt: number}>(cookies[OAUTH_STATE_COOKIE_NAME])
+    : null;
+  clearSecureCookie(req, res, OAUTH_STATE_COOKIE_NAME);
+
+  if (
+    !code ||
+    !state ||
+    !storedStatePayload ||
+    storedStatePayload.state !== state ||
+    Date.now() - storedStatePayload.createdAt > 10 * 60 * 1000
+  ) {
+    res.redirect(
+      '/?auth_error=' + encodeURIComponent('Sign-in state expired or could not be verified. Please try again.'),
+    );
+    return;
+  }
+
+  const oauth = resolveOAuthConfig(req);
+  if (!oauth.enabled) {
+    res.redirect('/?auth_error=' + encodeURIComponent('Server OAuth configuration is incomplete.'));
+    return;
+  }
+
+  try {
+    const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+      body: new URLSearchParams({
+        code,
+        client_id: oauth.clientId,
+        client_secret: oauth.clientSecret,
+        redirect_uri: oauth.redirectUri,
+        grant_type: 'authorization_code',
+      }).toString(),
+    });
+
+    if (!tokenRes.ok) {
+      res.redirect(
+        '/?auth_error=' +
+          encodeURIComponent(
+            'Unable to exchange Google authorization code. Verify GOOGLE_REDIRECT_URI matches Google Cloud Console.',
+          ),
+      );
+      return;
+    }
+
+    const tokenJson = (await tokenRes.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+    };
+
+    if (!tokenJson.access_token) {
+      res.redirect('/?auth_error=' + encodeURIComponent('Google did not return an access token.'));
+      return;
+    }
+
+    const identity = await resolveGoogleIdentity(tokenJson.access_token);
+    const email = identity.email.toLowerCase();
+    const session = readSessionCookie(req);
+    const consented = readConsentedEmailsCookie(req);
+    const existing = session.accounts[email];
+    const isConsented = Boolean(existing?.consentVerified || consented.has(email));
+    const expiresInMs =
+      (typeof tokenJson.expires_in === 'number' ? tokenJson.expires_in : 3600) * 1000;
+
+    session.accounts[email] = {
+      id: identity.sub,
+      email,
+      name: identity.name,
+      avatarUrl: identity.avatarUrl,
+      accessToken: tokenJson.access_token,
+      refreshToken: tokenJson.refresh_token || existing?.refreshToken,
+      expiresAt: Date.now() + Math.max(60_000, expiresInMs - 120_000),
+      connectedAt: existing?.connectedAt || Date.now(),
+      consentVerified: isConsented,
+    };
+    session.activeEmail = email;
+    writeSessionCookie(req, res, session);
+
+    res.redirect('/');
+  } catch {
+    res.redirect('/?auth_error=' + encodeURIComponent('Google sign-in failed while connecting your account.'));
   }
 });
 
@@ -84,6 +462,13 @@ authRouter.post('/challenge', requireAccountAuth, async (req: AuthenticatedReque
 
   const code = String(crypto.randomInt(100000, 1000000));
   const codeHash = hashChallengeCode(email, code);
+  const record: ChallengeRecord = {
+    email,
+    codeHash,
+    expiresAt: now + CHALLENGE_TTL_MS,
+    attempts: 0,
+    lastSentAt: now,
+  };
 
   const htmlBody = `
     <div style="font-family:sans-serif;max-width:520px;margin:0 auto;padding:24px;border:1px solid #e5e7eb;border-radius:16px">
@@ -118,17 +503,15 @@ authRouter.post('/challenge', requireAccountAuth, async (req: AuthenticatedReque
       body: JSON.stringify({raw}),
     });
 
-    activeChallenges.set(email, {
-      codeHash,
-      expiresAt: now + CHALLENGE_TTL_MS,
-      attempts: 0,
-      lastSentAt: now,
-    });
+    activeChallenges.set(email, record);
+    const challengeToken = encryptJsonPayload(record);
+    setSecureCookie(req, res, CHALLENGE_COOKIE_NAME, challengeToken, 300);
 
     res.json({
       sent: true,
       email: identity.email,
       expiresInSec: Math.floor(CHALLENGE_TTL_MS / 1000),
+      challengeToken,
     });
   } catch (err) {
     if (err instanceof GmailApiError) {
@@ -149,6 +532,7 @@ authRouter.post('/verify-challenge', requireAccountAuth, (req: AuthenticatedRequ
   const identity = req.accountIdentity!;
   const email = identity.email.toLowerCase();
   const submittedCode = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+  const bodyToken = typeof req.body?.challengeToken === 'string' ? req.body.challengeToken.trim() : '';
 
   if (!/^\d{6}$/.test(submittedCode)) {
     res.status(400).json({
@@ -158,7 +542,18 @@ authRouter.post('/verify-challenge', requireAccountAuth, (req: AuthenticatedRequ
     return;
   }
 
-  const record = activeChallenges.get(email);
+  let record = activeChallenges.get(email) || null;
+  if (!record) {
+    const cookies = parseCookies(req);
+    const rawCandidate = bodyToken || cookies[CHALLENGE_COOKIE_NAME] || '';
+    const decrypted = rawCandidate
+      ? decryptJsonPayload<ChallengeRecord>(rawCandidate)
+      : null;
+    if (decrypted && decrypted.email === email) {
+      record = decrypted;
+    }
+  }
+
   if (!record) {
     res.status(400).json({
       error: 'No active confirmation code found. Please request a new code.',
@@ -169,6 +564,7 @@ authRouter.post('/verify-challenge', requireAccountAuth, (req: AuthenticatedRequ
 
   if (Date.now() > record.expiresAt) {
     activeChallenges.delete(email);
+    clearSecureCookie(req, res, CHALLENGE_COOKIE_NAME);
     res.status(400).json({
       error: 'Confirmation code expired. Please request a new code.',
       code: 'CODE_EXPIRED',
@@ -178,6 +574,7 @@ authRouter.post('/verify-challenge', requireAccountAuth, (req: AuthenticatedRequ
 
   if (record.attempts >= MAX_VERIFY_ATTEMPTS) {
     activeChallenges.delete(email);
+    clearSecureCookie(req, res, CHALLENGE_COOKIE_NAME);
     res.status(429).json({
       error: 'Too many failed attempts. Please request a new confirmation code.',
       code: 'TOO_MANY_ATTEMPTS',
@@ -193,20 +590,57 @@ authRouter.post('/verify-challenge', requireAccountAuth, (req: AuthenticatedRequ
 
   if (!matches) {
     record.attempts += 1;
+    const updatedToken = encryptJsonPayload(record);
+    setSecureCookie(req, res, CHALLENGE_COOKIE_NAME, updatedToken, 300);
     res.status(400).json({
       error: 'Incorrect confirmation code. Please check your Gmail inbox and try again.',
       code: 'CODE_MISMATCH',
       remainingAttempts: Math.max(0, MAX_VERIFY_ATTEMPTS - record.attempts),
+      challengeToken: updatedToken,
     });
     return;
   }
 
   activeChallenges.delete(email);
+  clearSecureCookie(req, res, CHALLENGE_COOKIE_NAME);
+
+  // Persist consent verification in both session and long-lived consent cookies
+  const session = readSessionCookie(req);
+  if (session.accounts[email]) {
+    session.accounts[email].consentVerified = true;
+    writeSessionCookie(req, res, session);
+  }
+  const consented = readConsentedEmailsCookie(req);
+  consented.add(email);
+  writeConsentedEmailsCookie(req, res, consented);
+
   res.json({verified: true, email});
 });
 
 authRouter.post('/revoke', async (req, res) => {
-  const token = extractBearerToken(req);
+  const expectedEmail =
+    typeof req.headers['x-account-email'] === 'string'
+      ? req.headers['x-account-email'].trim().toLowerCase()
+      : '';
+  let token = extractBearerToken(req);
+  const session = readSessionCookie(req);
+  if (!token && expectedEmail && session.accounts[expectedEmail]) {
+    token = session.accounts[expectedEmail].accessToken;
+  }
+
+  if (expectedEmail) {
+    delete session.accounts[expectedEmail];
+    if (session.activeEmail === expectedEmail) {
+      session.activeEmail = Object.keys(session.accounts)[0] || null;
+    }
+    writeSessionCookie(req, res, session);
+
+    const consented = readConsentedEmailsCookie(req);
+    if (consented.delete(expectedEmail)) {
+      writeConsentedEmailsCookie(req, res, consented);
+    }
+  }
+
   if (!token) {
     res.status(400).json({
       error: 'Access token is required to revoke MailBox authorization.',

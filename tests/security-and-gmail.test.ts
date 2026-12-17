@@ -261,3 +261,73 @@ test('Gmail consent challenge sends 6-digit code via Gmail API, never leaks code
   }
 });
 
+test('Encrypted HttpOnly session cookie restores login and consent across page reloads until explicit signout', async () => {
+  const originalFetch = globalThis.fetch;
+  const {server, baseUrl} = await startTestServer();
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes('oauth2/v3/userinfo')) {
+      return new Response(
+        JSON.stringify({
+          sub: '555',
+          email: 'persist@gmail.com',
+          name: 'Persist User',
+          picture: '',
+        }),
+        {status: 200, headers: {'Content-Type': 'application/json'}},
+      );
+    }
+    return originalFetch(input, init);
+  }) as typeof fetch;
+
+  try {
+    const verifyRes = await originalFetch(`${baseUrl}/api/auth/verify`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer persistent-token',
+        'X-Requested-With': 'MailBox',
+      },
+    });
+    assert.equal(verifyRes.status, 200);
+    const setCookies = verifyRes.headers.getSetCookie();
+    assert.ok(setCookies.some((c) => c.startsWith('mailbox_session=') && c.includes('HttpOnly')));
+    const cookieHeader = setCookies.map((c) => c.split(';')[0]).join('; ');
+
+    // Simulate reload / desktop mode switch
+    const sessionRes = await originalFetch(`${baseUrl}/api/auth/session`, {
+      headers: {Cookie: cookieHeader},
+    });
+    assert.equal(sessionRes.status, 200);
+    const sessionJson = (await sessionRes.json()) as {
+      accounts: Array<{email: string; needsReauth: boolean}>;
+      activeEmail: string;
+      tokens: Record<string, string>;
+    };
+    assert.equal(sessionJson.activeEmail, 'persist@gmail.com');
+    assert.equal(sessionJson.accounts[0]?.needsReauth, false);
+    assert.equal(sessionJson.tokens['persist@gmail.com'], 'persistent-token');
+
+    // Explicit signout clears session cookie
+    const signoutRes = await originalFetch(`${baseUrl}/api/auth/signout`, {
+      method: 'POST',
+      headers: {
+        Cookie: cookieHeader,
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'MailBox',
+      },
+      body: JSON.stringify({email: 'persist@gmail.com'}),
+    });
+    assert.equal(signoutRes.status, 200);
+    const postSignoutCookies = signoutRes.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
+    const afterSignout = await originalFetch(`${baseUrl}/api/auth/session`, {
+      headers: {Cookie: postSignoutCookies},
+    });
+    const afterJson = (await afterSignout.json()) as {accounts: unknown[]};
+    assert.equal(afterJson.accounts.length, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    server.close();
+  }
+});
+
+

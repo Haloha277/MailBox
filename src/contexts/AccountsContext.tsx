@@ -3,11 +3,15 @@ import type {AccountProfile} from '../../shared/types/mail.ts';
 import {
   clearInMemoryToken,
   consumeGoogleRedirectResult,
+  fetchServerSession,
   getInMemoryToken,
+  setInMemoryToken,
   signInWithGoogleAccount,
   signOutFirebaseSession,
+  signOutServerSession,
   startGoogleBrowserRedirect,
   subscribeFirebaseAuth,
+  syncServerSwitchAccount,
 } from '../services/firebaseAuth.ts';
 
 const KNOWN_ACCOUNTS_STORAGE_KEY = 'mailbox_known_accounts_v1';
@@ -20,6 +24,7 @@ interface AccountsContextValue {
   needsAuth: boolean;
   needsConsentChallenge: boolean;
   isAuthenticating: boolean;
+  offlineOAuthEnabled: boolean;
   authError: string | null;
   clearAuthError: () => void;
   connectAccount: (loginHint?: string) => Promise<AccountProfile | null>;
@@ -35,7 +40,7 @@ interface AccountsContextValue {
 
 const AccountsContext = createContext<AccountsContextValue | null>(null);
 
-// In-memory consent verification tracker (never persisted to localStorage)
+// In-memory consent verification tracker hydrated from server HttpOnly cookie on load
 const verifiedConsentSet = new Set<string>();
 
 function loadStoredProfiles(): AccountProfile[] {
@@ -81,13 +86,26 @@ export const AccountsProvider: React.FC<{children: React.ReactNode}> = ({childre
   const [consentTick, setConsentTick] = useState(0);
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
   const [isAuthenticating, setIsAuthenticating] = useState(false);
+  const [offlineOAuthEnabled, setOfflineOAuthEnabled] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
   const registerConnectedResult = useCallback(
-    (result: {uid: string; email: string; name: string; avatarUrl: string}) => {
+    (result: {
+      uid: string;
+      email: string;
+      name: string;
+      avatarUrl: string;
+      consentVerified?: boolean;
+    }) => {
+      const email = result.email.toLowerCase();
+      if (result.consentVerified) {
+        verifiedConsentSet.add(email);
+        setConsentTick((v) => v + 1);
+      }
+
       const profile: AccountProfile = {
         id: result.uid,
-        email: result.email,
+        email,
         name: result.name,
         avatarUrl: result.avatarUrl,
         connectedAt: Date.now(),
@@ -112,20 +130,84 @@ export const AccountsProvider: React.FC<{children: React.ReactNode}> = ({childre
 
   useEffect(() => {
     let mounted = true;
-    consumeGoogleRedirectResult()
-      .then((res) => {
-        if (mounted && res) {
-          registerConnectedResult(res);
+
+    async function hydrateAuth() {
+      try {
+        // Check if server OAuth callback returned an error query param
+        if (typeof window !== 'undefined') {
+          const url = new URL(window.location.href);
+          const callbackErr = url.searchParams.get('auth_error');
+          if (callbackErr) {
+            if (mounted) setAuthError(callbackErr);
+            url.searchParams.delete('auth_error');
+            window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+          }
         }
-      })
-      .catch((err) => {
-        if (mounted) {
-          setAuthError(err instanceof Error ? err.message : 'Browser sign-in failed.');
+
+        const [serverSession, redirectRes] = await Promise.all([
+          fetchServerSession(),
+          consumeGoogleRedirectResult().catch((err) => {
+            if (mounted) {
+              setAuthError(err instanceof Error ? err.message : 'Browser sign-in failed.');
+            }
+            return null;
+          }),
+        ]);
+
+        if (!mounted) return;
+
+        if (serverSession) {
+          setOfflineOAuthEnabled(Boolean(serverSession.offlineOAuthEnabled));
+
+          for (const consentedEmail of serverSession.consentedEmails || []) {
+            verifiedConsentSet.add(consentedEmail.toLowerCase());
+          }
+          setConsentTick((v) => v + 1);
+
+          for (const [email, token] of Object.entries(serverSession.tokens || {})) {
+            if (token) setInMemoryToken(email, token);
+          }
+
+          if (serverSession.accounts.length > 0) {
+            setAccounts((prev) => {
+              const merged = new Map<string, AccountProfile>();
+              for (const p of prev) {
+                merged.set(p.email.toLowerCase(), {
+                  ...p,
+                  needsReauth: !getInMemoryToken(p.email),
+                });
+              }
+              for (const s of serverSession.accounts) {
+                merged.set(s.email.toLowerCase(), s);
+              }
+              const next = Array.from(merged.values());
+              persistProfiles(next);
+              return next;
+            });
+
+            if (serverSession.activeEmail) {
+              setActiveEmail(serverSession.activeEmail.toLowerCase());
+              try {
+                localStorage.setItem(
+                  ACTIVE_ACCOUNT_STORAGE_KEY,
+                  serverSession.activeEmail.toLowerCase(),
+                );
+              } catch {
+                // Ignore
+              }
+            }
+          }
         }
-      })
-      .finally(() => {
+
+        if (redirectRes) {
+          registerConnectedResult(redirectRes);
+        }
+      } finally {
         if (mounted) setIsCheckingAuth(false);
-      });
+      }
+    }
+
+    void hydrateAuth();
 
     const unsub = subscribeFirebaseAuth(() => {
       // Auth listener kept active for session cleanliness
@@ -188,18 +270,29 @@ export const AccountsProvider: React.FC<{children: React.ReactNode}> = ({childre
     [registerConnectedResult],
   );
 
-  const connectViaBrowserRedirect = useCallback(async (loginHint?: string) => {
-    setIsAuthenticating(true);
-    setAuthError(null);
-    try {
-      await startGoogleBrowserRedirect(loginHint);
-    } catch (err) {
-      const message =
-        err instanceof Error ? err.message : 'Unable to start browser redirect sign-in.';
-      setAuthError(message);
-      setIsAuthenticating(false);
-    }
-  }, []);
+  const connectViaBrowserRedirect = useCallback(
+    async (loginHint?: string) => {
+      setIsAuthenticating(true);
+      setAuthError(null);
+
+      const isEmbedded = typeof window !== 'undefined' && window.self !== window.top;
+      if (offlineOAuthEnabled && !isEmbedded) {
+        const qs = loginHint ? `?login_hint=${encodeURIComponent(loginHint)}` : '';
+        window.location.assign(`/api/auth/google/start${qs}`);
+        return;
+      }
+
+      try {
+        await startGoogleBrowserRedirect(loginHint);
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Unable to start browser redirect sign-in.';
+        setAuthError(message);
+        setIsAuthenticating(false);
+      }
+    },
+    [offlineOAuthEnabled],
+  );
 
   const completeConsentChallenge = useCallback((email: string) => {
     verifiedConsentSet.add(email.toLowerCase());
@@ -215,12 +308,12 @@ export const AccountsProvider: React.FC<{children: React.ReactNode}> = ({childre
     } catch {
       // Ignore
     }
+    void syncServerSwitchAccount(normalized);
   }, []);
 
   const markAccountNeedsReauth = useCallback((email: string) => {
     const normalized = email.toLowerCase();
     clearInMemoryToken(normalized);
-    verifiedConsentSet.delete(normalized);
     setAccounts((prev) =>
       prev.map((acc) => (acc.email === normalized ? {...acc, needsReauth: true} : acc)),
     );
@@ -229,16 +322,15 @@ export const AccountsProvider: React.FC<{children: React.ReactNode}> = ({childre
   const signOutAccount = useCallback((email: string) => {
     const normalized = email.toLowerCase();
     clearInMemoryToken(normalized);
-    verifiedConsentSet.delete(normalized);
     setAccounts((prev) => {
       const remaining = prev.filter((a) => a.email !== normalized);
       persistProfiles(remaining);
       return remaining;
     });
+    void signOutServerSession({email: normalized});
   }, []);
 
   const signOutAll = useCallback(async () => {
-    verifiedConsentSet.clear();
     setAccounts([]);
     setActiveEmail(null);
     try {
@@ -247,39 +339,45 @@ export const AccountsProvider: React.FC<{children: React.ReactNode}> = ({childre
     } catch {
       // Ignore
     }
-    await signOutFirebaseSession();
+    await Promise.all([signOutFirebaseSession(), signOutServerSession({all: true})]);
   }, []);
 
   const disconnectAuthorization = useCallback(
     async (email: string): Promise<{ok: boolean; message?: string}> => {
       const normalized = email.toLowerCase();
       const token = getInMemoryToken(normalized);
-      if (token) {
-        try {
-          const res = await fetch('/api/auth/revoke', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'X-Requested-With': 'MailBox',
-            },
-          });
-          if (!res.ok) {
-            const data = (await res.json().catch(() => ({}))) as {error?: string};
-            signOutAccount(normalized);
-            return {
-              ok: false,
-              message:
-                data.error ||
-                'Removed from MailBox, though Google authorization revocation returned a warning.',
-            };
-          }
-        } catch {
+      verifiedConsentSet.delete(normalized);
+      setConsentTick((v) => v + 1);
+
+      try {
+        const headers: Record<string, string> = {
+          'X-Account-Email': normalized,
+          'X-Requested-With': 'MailBox',
+        };
+        if (token) {
+          headers.Authorization = `Bearer ${token}`;
+        }
+        const res = await fetch('/api/auth/revoke', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers,
+        });
+        if (!res.ok) {
+          const data = (await res.json().catch(() => ({}))) as {error?: string};
           signOutAccount(normalized);
           return {
             ok: false,
-            message: 'Removed from MailBox. Check your Google Account security page if needed.',
+            message:
+              data.error ||
+              'Removed from MailBox, though Google authorization revocation returned a warning.',
           };
         }
+      } catch {
+        signOutAccount(normalized);
+        return {
+          ok: false,
+          message: 'Removed from MailBox. Check your Google Account security page if needed.',
+        };
       }
       signOutAccount(normalized);
       return {ok: true};
@@ -305,6 +403,7 @@ export const AccountsProvider: React.FC<{children: React.ReactNode}> = ({childre
         needsAuth,
         needsConsentChallenge,
         isAuthenticating,
+        offlineOAuthEnabled,
         authError,
         clearAuthError: () => setAuthError(null),
         connectAccount,

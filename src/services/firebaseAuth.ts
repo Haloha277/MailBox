@@ -66,9 +66,11 @@ async function verifyAndExtractAccount(
   avatarUrl: string;
   accessToken: string;
   uid: string;
+  consentVerified: boolean;
 }> {
   const verifyRes = await fetch('/api/auth/verify', {
     method: 'POST',
+    credentials: 'same-origin',
     headers: {
       Authorization: `Bearer ${accessToken}`,
       'X-Requested-With': 'MailBox',
@@ -81,6 +83,7 @@ async function verifyAndExtractAccount(
   }
 
   const verified = (await verifyRes.json()) as {
+    consentVerified?: boolean;
     account: {id: string; email: string; name: string; avatarUrl: string};
   };
 
@@ -93,7 +96,83 @@ async function verifyAndExtractAccount(
     name: verified.account.name || user.displayName || email.split('@')[0],
     avatarUrl: verified.account.avatarUrl || user.photoURL || '',
     accessToken,
+    consentVerified: Boolean(verified.consentVerified),
   };
+}
+
+export interface ServerSessionSnapshot {
+  accounts: Array<{
+    id: string;
+    email: string;
+    name: string;
+    avatarUrl: string;
+    connectedAt: number;
+    needsReauth: boolean;
+  }>;
+  activeEmail: string | null;
+  tokens: Record<string, string>;
+  consentedEmails: string[];
+  offlineOAuthEnabled: boolean;
+}
+
+export async function fetchServerSession(): Promise<ServerSessionSnapshot | null> {
+  try {
+    const res = await fetch('/api/auth/session', {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: {'X-Requested-With': 'MailBox'},
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as ServerSessionSnapshot;
+  } catch {
+    return null;
+  }
+}
+
+export async function refreshServerSessionToken(email: string): Promise<string | null> {
+  try {
+    const res = await fetch('/api/auth/refresh', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'X-Account-Email': email.toLowerCase(),
+        'X-Requested-With': 'MailBox',
+      },
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {accessToken?: string};
+    if (data.accessToken) {
+      setInMemoryToken(email, data.accessToken);
+      return data.accessToken;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function syncServerSwitchAccount(email: string): Promise<void> {
+  await fetch('/api/auth/switch', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'MailBox',
+    },
+    body: JSON.stringify({email}),
+  }).catch(() => undefined);
+}
+
+export async function signOutServerSession(params: {email?: string; all?: boolean}): Promise<void> {
+  await fetch('/api/auth/signout', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'MailBox',
+    },
+    body: JSON.stringify(params),
+  }).catch(() => undefined);
 }
 
 function mapFirebaseAuthError(err: unknown): Error {

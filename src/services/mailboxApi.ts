@@ -7,6 +7,7 @@ import type {
   MailboxListResponse,
   ThreadDetailResponse,
 } from '../../shared/types/mail.ts';
+import {refreshServerSessionToken} from './firebaseAuth.ts';
 
 export class ApiClientError extends Error {
   status: number;
@@ -30,17 +31,20 @@ async function apiRequest<T>(
   opts: RequestOptions,
   init: RequestInit = {},
 ): Promise<T> {
-  const headers = new Headers(init.headers);
-  headers.set('Authorization', `Bearer ${opts.token}`);
-  headers.set('X-Account-Email', opts.accountEmail);
-  headers.set('X-Requested-With', 'MailBox');
-  if (init.body && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json');
-  }
+  const buildHeaders = (bearerToken: string) => {
+    const headers = new Headers(init.headers);
+    headers.set('Authorization', `Bearer ${bearerToken}`);
+    headers.set('X-Account-Email', opts.accountEmail);
+    headers.set('X-Requested-With', 'MailBox');
+    if (init.body && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    return headers;
+  };
 
   let res: Response;
   try {
-    res = await fetch(path, {...init, headers});
+    res = await fetch(path, {...init, credentials: 'same-origin', headers: buildHeaders(opts.token)});
   } catch {
     throw new ApiClientError(
       'Network unavailable or MailBox backend could not be reached.',
@@ -50,7 +54,25 @@ async function apiRequest<T>(
   }
 
   if (res.status === 401) {
-    opts.onTokenExpired?.(opts.accountEmail);
+    const freshToken = await refreshServerSessionToken(opts.accountEmail);
+    if (freshToken) {
+      try {
+        res = await fetch(path, {
+          ...init,
+          credentials: 'same-origin',
+          headers: buildHeaders(freshToken),
+        });
+      } catch {
+        throw new ApiClientError(
+          'Network unavailable or MailBox backend could not be reached.',
+          0,
+          'NETWORK_UNAVAILABLE',
+        );
+      }
+    }
+    if (res.status === 401) {
+      opts.onTokenExpired?.(opts.accountEmail);
+    }
   }
 
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
@@ -195,20 +217,32 @@ export async function downloadAttachment(
     filename: params.filename,
     mimeType: params.mimeType,
   });
-  const res = await fetch(
-    `/api/gmail/messages/${encodeURIComponent(params.messageId)}/attachments/${encodeURIComponent(
-      params.attachmentId,
-    )}?${qs.toString()}`,
-    {
-      headers: {
-        Authorization: `Bearer ${opts.token}`,
-        'X-Account-Email': opts.accountEmail,
-        'X-Requested-With': 'MailBox',
-      },
+  const targetUrl = `/api/gmail/messages/${encodeURIComponent(params.messageId)}/attachments/${encodeURIComponent(
+    params.attachmentId,
+  )}?${qs.toString()}`;
+  let res = await fetch(targetUrl, {
+    credentials: 'same-origin',
+    headers: {
+      Authorization: `Bearer ${opts.token}`,
+      'X-Account-Email': opts.accountEmail,
+      'X-Requested-With': 'MailBox',
     },
-  );
+  });
   if (res.status === 401) {
-    opts.onTokenExpired?.(opts.accountEmail);
+    const freshToken = await refreshServerSessionToken(opts.accountEmail);
+    if (freshToken) {
+      res = await fetch(targetUrl, {
+        credentials: 'same-origin',
+        headers: {
+          Authorization: `Bearer ${freshToken}`,
+          'X-Account-Email': opts.accountEmail,
+          'X-Requested-With': 'MailBox',
+        },
+      });
+    }
+    if (res.status === 401) {
+      opts.onTokenExpired?.(opts.accountEmail);
+    }
   }
   if (!res.ok) {
     throw new ApiClientError('Failed to download attachment.', res.status, 'DOWNLOAD_FAILED');

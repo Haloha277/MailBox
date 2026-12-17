@@ -1,5 +1,10 @@
 import crypto from 'node:crypto';
 import type {NextFunction, Request, Response} from 'express';
+import {
+  readSessionCookie,
+  refreshGoogleAccessToken,
+  writeSessionCookie,
+} from './sessionCookie.ts';
 
 export interface VerifiedGoogleIdentity {
   sub: string;
@@ -90,7 +95,8 @@ export function extractBearerToken(req: Request): string | null {
     return null;
   }
   const token = authHeader.slice(7).trim();
-  return token.length > 0 ? token : null;
+  if (!token || token === 'session') return null;
+  return token;
 }
 
 export async function requireAccountAuth(
@@ -98,19 +104,50 @@ export async function requireAccountAuth(
   res: Response,
   next: NextFunction,
 ) {
-  const token = extractBearerToken(req);
+  const expectedAccount =
+    typeof req.headers['x-account-email'] === 'string'
+      ? req.headers['x-account-email'].trim().toLowerCase()
+      : '';
+
+  let token = extractBearerToken(req);
+  const session = readSessionCookie(req);
+  const storedAccount = expectedAccount ? session.accounts[expectedAccount] : undefined;
+
+  if (!token && storedAccount?.accessToken) {
+    if (
+      storedAccount.refreshToken &&
+      storedAccount.expiresAt <= Date.now() &&
+      process.env.GOOGLE_CLIENT_ID &&
+      process.env.GOOGLE_CLIENT_SECRET
+    ) {
+      const refreshed = await refreshGoogleAccessToken(
+        storedAccount.refreshToken,
+        process.env.GOOGLE_CLIENT_ID.trim(),
+        process.env.GOOGLE_CLIENT_SECRET.trim(),
+      );
+      if (refreshed) {
+        storedAccount.accessToken = refreshed.accessToken;
+        storedAccount.expiresAt = refreshed.expiresAt;
+        writeSessionCookie(req, res, session);
+      }
+    }
+    token = storedAccount.accessToken;
+  }
+
   if (!token) {
+    if (req.headers.authorization && !expectedAccount) {
+      res.status(400).json({
+        error: 'Missing X-Account-Email header for account isolation.',
+        code: 'MISSING_ACCOUNT_HEADER',
+      });
+      return;
+    }
     res.status(401).json({
       error: 'Authentication required. Please sign in to MailBox.',
       code: 'UNAUTHORIZED',
     });
     return;
   }
-
-  const expectedAccount =
-    typeof req.headers['x-account-email'] === 'string'
-      ? req.headers['x-account-email'].trim().toLowerCase()
-      : '';
 
   if (!expectedAccount) {
     res.status(400).json({
@@ -136,6 +173,36 @@ export async function requireAccountAuth(
     next();
   } catch (error) {
     const err = error as Error & {statusCode?: number; code?: string};
+    // Retry once via refreshToken if access token expired mid-session
+    if (
+      err.statusCode === 401 &&
+      storedAccount?.refreshToken &&
+      process.env.GOOGLE_CLIENT_ID &&
+      process.env.GOOGLE_CLIENT_SECRET
+    ) {
+      const refreshed = await refreshGoogleAccessToken(
+        storedAccount.refreshToken,
+        process.env.GOOGLE_CLIENT_ID.trim(),
+        process.env.GOOGLE_CLIENT_SECRET.trim(),
+      );
+      if (refreshed) {
+        storedAccount.accessToken = refreshed.accessToken;
+        storedAccount.expiresAt = refreshed.expiresAt;
+        writeSessionCookie(req, res, session);
+        try {
+          const identity = await resolveGoogleIdentity(refreshed.accessToken);
+          if (identity.email === expectedAccount) {
+            req.accessToken = refreshed.accessToken;
+            req.accountIdentity = identity;
+            next();
+            return;
+          }
+        } catch {
+          // Fall through to 401 response
+        }
+      }
+    }
+
     res.status(err.statusCode || 401).json({
       error: err.message || 'Authentication failed.',
       code: err.code || 'AUTH_FAILED',
