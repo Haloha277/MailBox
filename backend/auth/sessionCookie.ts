@@ -33,6 +33,13 @@ function getCipherKey(): Buffer {
   if (raw.length >= 16) {
     return crypto.createHash('sha256').update(raw).digest();
   }
+  const googleSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() || '';
+  if (googleSecret.length >= 12) {
+    return crypto
+      .createHmac('sha256', googleSecret)
+      .update('mailbox-serverless-cipher-v1')
+      .digest();
+  }
   return EPHEMERAL_FALLBACK_KEY;
 }
 

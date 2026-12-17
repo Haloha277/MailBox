@@ -49,7 +49,15 @@ const EPHEMERAL_CHALLENGE_SECRET = crypto.randomBytes(32).toString('hex');
 function getChallengeSecret(): string {
   const configured =
     process.env.SESSION_SECRET?.trim() || process.env.TOKEN_ENCRYPTION_KEY?.trim() || '';
-  return configured.length >= 16 ? configured : EPHEMERAL_CHALLENGE_SECRET;
+  if (configured.length >= 16) return configured;
+  const googleSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() || '';
+  if (googleSecret.length >= 12) {
+    return crypto
+      .createHmac('sha256', googleSecret)
+      .update('mailbox-challenge-secret-v1')
+      .digest('hex');
+  }
+  return EPHEMERAL_CHALLENGE_SECRET;
 }
 
 interface ChallengeRecord {

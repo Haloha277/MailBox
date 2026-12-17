@@ -712,6 +712,7 @@ mcpRouter.post('/', async (req, res) => {
   const server = createMailBoxMcpServer(auth);
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
+    enableJsonResponse: true,
   });
 
   res.on('close', () => {
